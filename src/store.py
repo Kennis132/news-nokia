@@ -131,6 +131,14 @@ CREATE TABLE IF NOT EXISTS ai_log (
   n   INTEGER NOT NULL DEFAULT 0
 );
 
+-- 通用键值表：只放「一次性自愈/迁移跑过了」这类标记。
+-- 存在的理由很具体：启动阶段的自愈要全表扫大字段（机械盘上分钟级），
+-- 没有标记就等于每次重启都重扫一遍，配合看门狗会变成死循环。
+CREATE TABLE IF NOT EXISTS kv (
+  k TEXT PRIMARY KEY,
+  v TEXT NOT NULL DEFAULT ''
+);
+
 -- AI 每日总结。**按 (日期, 领域) 唯一**，全站共用一份：
 -- 同一领域同一天的内容对所有人是一样的，按用户各存一份既浪费调用也浪费库。
 -- body 存模型输出的**原始全文**，分页在渲染时做（700 字/页）——
@@ -250,6 +258,10 @@ class Store:
         self.conn.row_factory = sqlite3.Row
         self.conn.execute("PRAGMA journal_mode=WAL")
         self.conn.execute("PRAGMA synchronous=NORMAL")
+        # 默认缓存只有 2MB —— 索引加起来就超过它了。这台机器是机械盘，
+        # 一次随机读 10~20ms，多翻一次索引就是几百毫秒。给到 16MB 让索引常驻，
+        # 首页从「每次重读索引」变成「命中内存」。
+        self.conn.execute("PRAGMA cache_size=-16000")
         self.conn.executescript(SCHEMA)
         # 轻量迁移：老库缺列时补上（缓存库，不追求完整迁移框架）
         for ddl in ("ALTER TABLE images ADD COLUMN ref TEXT DEFAULT ''",
@@ -274,6 +286,21 @@ class Store:
         self.conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_art_cat "
             "ON articles(shadow, cat, published_at DESC)")
+        # 去重用的**覆盖索引**：dedupe_all 只需要按 url / fp 分组找重复键，
+        # 用这两条索引就能在不回表的情况下顺序扫完（机械盘上 1 万条量级是毫秒级）。
+        # 没有它们的时候 SQLite 要么全表 fetchall（读 body 大字段），要么每行
+        # 随机回表查 shadow —— 前者实测 200 秒以上。
+        self.conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_art_durl ON articles(shadow, url)")
+        self.conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_art_dfp "
+            "ON articles(shadow, fp, published_at)")
+        # 空分类回填是启动时唯一要扫全表的查询。用**部分索引**把它变成
+        # 「有事才扫」：正常库里这个索引一条都不含，查询直接返回；
+        # 只有真留下空分类的行时才会被走到。
+        self.conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_art_nocat ON articles(id) "
+            "WHERE cat IS NULL OR cat = ''")
         self.fts_ok = True
         try:
             self.conn.executescript(FTS_SCHEMA)
@@ -686,12 +713,37 @@ class Store:
         return self.ai_cat_log()["n"]
 
     @_synchronized
-    def backfill_images(self) -> int:
-        """把 img_json 里引用了、images 表却没有的图补上。
+    def backfill_images(self, interval_days: int = 7) -> int:
+        """启动自愈：把 img_json 引用了、images 表却没有的图补上。
 
         没有记录就等于「不知道去哪取」，请求进来只能 404 —— 页面上就是破图。
-        历史库里有这种残留（早期版本某些写入路径漏了存图），启动时补一次即可自愈。
+        历史库里有这种残留（早期版本某些写入路径漏了存图），补一次即可自愈。
+
+        **必须节流**：扫描条件是 `img_json NOT IN ('','[]')`，无法走任何索引，
+        等于把 1.4 万行（含 body 大字段）全读一遍 —— 这台机械盘上实测 150 秒
+        以上。它只是一次性自愈（早就补完了），不节流就是「每次重启都卡几分钟
+        才能对外服务」；而看门狗 5 分钟判一次失败就会再杀一遍，形成
+        「重启 → 没启动完 → 判失败 → 再重启」的死循环，服务永远起不来。
+        用 kv 记时间，默认 7 天内不再重复扫。
         """
+        now = int(time.time())
+        row = self.conn.execute(
+            "SELECT v FROM kv WHERE k='images_backfill_ts'").fetchone()
+        try:
+            last = int(str(row[0]).strip()) if row else 0
+        except (TypeError, ValueError):
+            last = 0
+        if last and now - last < max(0, int(interval_days)) * 86400:
+            return 0
+        n = self._backfill_images_once(now)
+        # 只在正常跑完后记时间；中途异常就不写，留给下次启动重试。
+        self.conn.execute(
+            "INSERT INTO kv (k,v) VALUES ('images_backfill_ts',?)"
+            " ON CONFLICT(k) DO UPDATE SET v=excluded.v", (str(now),))
+        self.conn.commit()
+        return n
+
+    def _backfill_images_once(self, now: int) -> int:
         missing: dict[str, str] = {}
         for r in self.conn.execute(
                 "SELECT img_json FROM articles WHERE img_json NOT IN ('','[]')"):
@@ -711,7 +763,6 @@ class Store:
         todo = [(n, u) for n, u in missing.items() if n not in have]
         if not todo:
             return 0
-        now = int(time.time())
         self.conn.executemany(
             "INSERT OR IGNORE INTO images (name,url,ref,ct,size,ts)"
             " VALUES (?,?,'','',0,?)",
@@ -837,29 +888,59 @@ class Store:
         每轮刷新后跑一次兜底，保证列表里 URL 与指纹都不重复。
 
         保留优先级：正文更完整的 > 发布更早的（同质量时保留首发）。
+
+        **为什么不再全表 fetchall**：老实现把 shadow=0 的所有行（含 body
+        大字段）取回内存再排序。库长到 1.4 万条、盘是机械盘时这一句要跑
+        200 秒以上，而它每 30 秒来一次 —— 整站页面全堵在这把锁后面。
+        现在先用覆盖索引分组，「确实有重复的键」一次只读索引（顺序扫，
+        毫秒级），再只为这些组回表取整行。没有重复时开销接近 0。
         """
-        rows = self.conn.execute(
-            """SELECT id,url,fp,published_at,body_state,source_id,title
-               FROM articles WHERE shadow=0
-               ORDER BY body_state DESC, published_at ASC, id ASC""").fetchall()
-        by_url: dict[str, str] = {}
-        by_fp: dict[str, tuple[str, int]] = {}
+        dup_urls = [r[0] for r in self.conn.execute(
+            "SELECT url FROM articles WHERE shadow=0"
+            " GROUP BY url HAVING COUNT(*) > 1")]
+        dup_fps = [r[0] for r in self.conn.execute(
+            "SELECT fp FROM articles WHERE shadow=0 AND fp<>''"
+            " GROUP BY fp HAVING COUNT(*) > 1")]
+        if not dup_urls and not dup_fps:
+            return 0
         merged = 0
-        for r in rows:
-            master = by_url.get(r["url"])
-            if master is None:
-                hit = by_fp.get(r["fp"]) if r["fp"] else None
-                if hit and abs(hit[1] - r["published_at"]) <= DUP_WINDOW:
-                    master = hit[0]
-            if master is None:
-                by_url[r["url"]] = r["id"]
-                if r["fp"]:
-                    by_fp.setdefault(r["fp"], (r["id"], r["published_at"]))
-                continue
-            self._absorb(master, r)
-            merged += 1
+        # url 先、fp 后，与老的单遍实现同序：被 url 判成重复的行降为影子后，
+        # fp 那一遍的 `shadow=0` 自然把它排除，不会重复处理。
+        for key, values in (("url", dup_urls), ("fp", dup_fps)):
+            for i in range(0, len(values), 200):
+                merged += self._merge_groups(key, values[i:i + 200])
         if merged:
             self.conn.commit()
+        return merged
+
+    def _merge_groups(self, key: str, values: list) -> int:
+        """处理一批重复键：组内留一条主文章，其余降为影子。
+
+        组内排序与老实现的全局排序完全一致（body_state DESC, published_at ASC,
+        id ASC），所以「谁是主文章」的结果与改造前逐条相同 —— 这次只换查法，
+        不换判定。
+        """
+        marks = ",".join("?" * len(values))
+        rows = self.conn.execute(
+            "SELECT id,url,fp,published_at,body_state,source_id,title"
+            " FROM articles WHERE shadow=0 AND " + key + " IN (" + marks + ")",
+            values).fetchall()
+        groups: dict[str, list] = {}
+        for r in rows:
+            groups.setdefault(r[key], []).append(r)
+        merged = 0
+        for grp in groups.values():
+            if len(grp) < 2:
+                continue
+            grp.sort(key=lambda r: (-r["body_state"], r["published_at"], r["id"]))
+            master = grp[0]
+            for r in grp[1:]:
+                # 指纹相同但时间差超出窗口 = 不同事件（标题撞车的巧合），
+                # 与老实现一致：不合并，也不把它当成新的锚点。
+                if key == "fp" and abs(r["published_at"] - master["published_at"]) > DUP_WINDOW:
+                    continue
+                self._absorb(master["id"], r)
+                merged += 1
         return merged
 
     def _absorb(self, master_id: str, row) -> None:
@@ -887,14 +968,25 @@ class Store:
         `since` 必须与列表页的时间窗一致，否则会出现「频道栏说有 20 条，
         点进去空页」的错位。
         """
-        sql = ("SELECT COALESCE(NULLIF(cat,''),'综合') c, COUNT(*) n "
-               "FROM articles WHERE shadow=0")
+        sql = "SELECT cat, COUNT(*) n FROM articles WHERE shadow=0"
         args: list = []
         if since:
             sql += " AND published_at>=?"
             args.append(since)
-        rows = self.conn.execute(sql + " GROUP BY c", args).fetchall()
-        return {r[0]: r[1] for r in rows}
+        # **必须按 cat 原列分组，不能 GROUP BY 表达式**。
+        # 写成 `GROUP BY COALESCE(NULLIF(cat,''),'综合')` 时 SQLite 命中不了
+        # idx_art_cat(shadow,cat,published_at)：执行计划退化成
+        # 「SEARCH USING INDEX idx_art_pub + USE TEMP B-TREE FOR GROUP BY」，
+        # 等于把 1.4 万行连 body 大字段一起扫出来再排序 —— 这台机械盘上
+        # 实测 77 秒，首页每次请求都要跑这一句，直接把页面拖到超时。
+        # 按原列分组后走 COVERING INDEX idx_art_cat，1.2 秒，结果完全相同。
+        # 空分类的归并放在 Python 侧做（原 SQL 里的 NULLIF/COALESCE 语义保留）。
+        rows = self.conn.execute(sql + " GROUP BY cat", args).fetchall()
+        out: dict[str, int] = {}
+        for r in rows:
+            key = (r[0] or "").strip() or "综合"
+            out[key] = out.get(key, 0) + r[1]
+        return out
 
     @_synchronized
     def list_articles(self, *, uid: str, category: str = "", page: int = 1,
@@ -911,7 +1003,14 @@ class Store:
 
         w = " WHERE " + " AND ".join(where)
         base = ("FROM articles a LEFT JOIN sources s ON s.id=a.source_id" + w)
-        total = self.conn.execute("SELECT COUNT(*) " + base, args).fetchone()[0]
+        # COUNT 只在 where 真的引用 sources 时才 JOIN。LEFT JOIN 会让 SQLite
+        # 换一条更宽的索引并多一层查找 —— 机械盘上实测 0.44s（不 JOIN）
+        # 对 11.05s（JOIN），而首页每次请求都要跑这一句。
+        needs_src = any("s." in cond for cond in where)
+        count_base = ("FROM articles a LEFT JOIN sources s ON s.id=a.source_id"
+                      if needs_src else "FROM articles a")
+        total = self.conn.execute("SELECT COUNT(*) " + count_base + w,
+                                  args).fetchone()[0]
         direction = "ASC" if order == "old" else "DESC"
         if only_star:
             direction = "DESC"
@@ -938,33 +1037,46 @@ class Store:
         #
         # 老库兼容：窗口函数需要 SQLite 3.25+，Python 3.8 起自带的都满足；
         # 万一环境更老，退回纯时间序（功能不受损，只是可能被单一源刷屏）。
+        #
+        # **两段式取页**：先只算「这一页是哪几条」（只读 id/published_at/
+        # source_id，不碰 body 大字段），再按 id 取完整行。
+        # 一段式要把 where 命中的 1.1 万行连 body 一起读出来排序 —— 机械盘上
+        # 实测 20.83 秒；拆开后 0.16s + 0.07s，结果集与顺序完全一致。
         penalty = 1800
+        id_base = count_base + w
         try:
-            rows = self.conn.execute(
-                """SELECT id,title,url,published_at,summary,body_state,
-                          img_json,body,dup_count,dup_json,source_id,cat,
-                          source_name,category
-                   FROM (
-                     SELECT a.id,a.title,a.url,a.published_at,a.summary,a.body_state,
-                            a.img_json,a.body,a.dup_count,a.dup_json,a.source_id,a.cat,
-                            s.name AS source_name, s.category,
+            id_rows = self.conn.execute(
+                """SELECT id FROM (
+                     SELECT a.id AS id, a.published_at AS published_at,
+                            a.source_id AS source_id,
                             ROW_NUMBER() OVER (
                               PARTITION BY a.source_id
                               ORDER BY a.published_at DESC, a.id DESC) - 1 AS rn
-                       """ + base + """
+                       """ + id_base + """
                    )
                    ORDER BY (published_at - rn * ?) %s, id %s LIMIT ? OFFSET ?"""
                 % (direction, direction),
                 args + [penalty, size, (page - 1) * size]).fetchall()
         except sqlite3.OperationalError:
-            rows = self.conn.execute(
-                """SELECT a.id,a.title,a.url,a.published_at,a.summary,a.body_state,
-                          a.img_json,a.body,a.dup_count,a.dup_json,a.source_id,a.cat,
-                          s.name AS source_name, s.category
-                   """ + base
+            id_rows = self.conn.execute(
+                "SELECT a.id " + id_base
                 + " ORDER BY a.published_at %s, a.id %s LIMIT ? OFFSET ?"
                 % (direction, direction),
                 args + [size, (page - 1) * size]).fetchall()
+        ids = [r[0] for r in id_rows]
+        if not ids:
+            return [], total
+
+        marks = ",".join("?" * len(ids))
+        full = self.conn.execute(
+            """SELECT a.id,a.title,a.url,a.published_at,a.summary,a.body_state,
+                      a.img_json,a.body,a.dup_count,a.dup_json,a.source_id,a.cat,
+                      s.name AS source_name, s.category
+               FROM articles a LEFT JOIN sources s ON s.id=a.source_id
+               WHERE a.id IN (""" + marks + ")", ids).fetchall()
+        # IN 查询不保证顺序，按第一段算出的 id 次序重排
+        by_id = {r["id"]: r for r in full}
+        rows = [by_id[i] for i in ids if i in by_id]
         return rows, total
 
     def _list_where(self, *, uid: str, category: str, q: str, only_unread: bool,

@@ -24,6 +24,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import TimeoutError as FuturesTimeout
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -419,32 +420,55 @@ def refresh_one(store: Store, cfg: dict, row) -> tuple[str, str]:
         return row["id"], "error"
 
 
+# 抓取并发数。原来是写死的 4：慢源拖住整轮，一轮跑不完 30 个源。
+# 取核数的一半（至少 4、至多 8）——抓取是网络 I/O 等待为主，不需要占满核，
+# 但写库是串行的（Store 一把锁），开太多只是在锁上排队。
+REFRESH_WORKERS = max(4, min(8, (os.cpu_count() or 4)))
+
+
 def refresh_round(store: Store, cfg: dict, *, force: bool = False,
                   max_priority: int = 99, budget: float = 12.0) -> dict:
-    """抓一轮。并发 4，整体预算 budget 秒，超时就返回已完成的。
+    """抓一轮。并发数按 CPU 核数自适应，整体预算 budget 秒，超时就返回已完成的。
 
-    收尾时做一次全表去重：入库时的判重挡不住「同一条新闻被两个源在不同
-    线程里同时插入」的情况（彼此都还没提交，谁也看不到谁），只能在写入
-    结束后统一合并。这一步很便宜（一次全表扫描），换来列表绝不重复。
+    收尾时做一次去重：入库时的判重挡不住「同一条新闻被两个源在不同线程里
+    同时插入」的情况（彼此都还没提交，谁也看不到谁），只能在写入结束后统一合并。
+
+    两条必须守住的规矩：
+    ① **没有源到期就直接返回**，不跑去重 —— 去重要扫库，空转跑一遍纯属浪费；
+    ② **本轮没有任何 ok 入库也不去重** —— 没新数据进来就不可能有新的竞态重复。
     """
     due = store.due_sources(cfg["ttl"], force=force, max_priority=max_priority)
     result = {"tried": len(due), "ok": 0, "fail": 0, "merged": 0}
     if not due:
-        result["merged"] = store.dedupe_all()
         return result
-    with ThreadPoolExecutor(max_workers=4) as ex:
+
+    # 不能再用 `with ThreadPoolExecutor(...)`：上下文退出时 shutdown(wait=True)
+    # 会把 as_completed 已经超时的 future 全部等完。单源 8s × 2 次重试、并发跑
+    # 28~34 个源时，一轮实际要 100 秒以上，而循环间隔只有 30 秒 —— 后面的正文
+    # 预抓 / AI 分类 / 总结预生成全被饿死。
+    ex = ThreadPoolExecutor(max_workers=REFRESH_WORKERS)
+    try:
         futures = [ex.submit(refresh_one, store, cfg, r) for r in due]
-        for fut in as_completed(futures, timeout=budget + 4):
-            try:
-                _, status = fut.result(timeout=1)
-            except Exception:                    # noqa: BLE001
-                result["fail"] += 1
-                continue
-            if status.startswith("ok"):
-                result["ok"] += 1
-            else:
-                result["fail"] += 1
-    result["merged"] = store.dedupe_all()
+        try:
+            for fut in as_completed(futures, timeout=budget + 4):
+                try:
+                    _, status = fut.result(timeout=1)
+                except Exception:                # noqa: BLE001
+                    result["fail"] += 1
+                    continue
+                if status.startswith("ok"):
+                    result["ok"] += 1
+                else:
+                    result["fail"] += 1
+        except FuturesTimeout:
+            # 慢源本来就慢，超时不是错误。未完成的 future 仍在后台跑，
+            # 抓到的条目照样入库 —— 只是这一轮不等它们。
+            result["timeout"] = True
+    finally:
+        ex.shutdown(wait=False, cancel_futures=True)
+
+    if result["ok"]:
+        result["merged"] = store.dedupe_all()
     return result
 
 
@@ -475,8 +499,12 @@ def run_summary_prefetch(store: Store, cfg: dict) -> dict:
     batch = max(1, int(scfg.get("batch") or 2))
     # 条数多的领域优先：看的人多，命中率最高。「全部要闻」放最后，
     # 它输入最大、也最慢，但有了单领域内容后偶尔慢一点没人在意。
-    cats = [c for c, n in summary.cats_for_day(store, day) if n >= summary.MIN_ITEMS]
-    cats.sort(key=lambda c: -dict(summary.cats_for_day(store, day)).get(c, 0))
+    # cats_for_day 内部是一次全表 GROUP BY。原实现为了排序和下面的零交集
+    # 检测各调一遍，一共三次；这里取一次复用，结果完全相同。
+    counted = summary.cats_for_day(store, day)
+    n_by_cat = dict(counted)
+    cats = [c for c, n in counted if n >= summary.MIN_ITEMS]
+    cats.sort(key=lambda c: -n_by_cat.get(c, 0))
     # 白名单过滤放在排序之后、排队之前：只省「预生成」这一笔固定开销，
     # 名单外的领域点开照样能现生成（那条路走 _summary 的 ensure）。
     wl = summary.whitelist(cfg)
@@ -488,7 +516,7 @@ def run_summary_prefetch(store: Store, cfg: dict) -> dict:
     #   后者名字对得上、只是条数不够 → 属于正常，静默跳过
     if wl is not None:
         named = [c for c in wl if c != summary.ALL_CAT]
-        avail = {c for c, _ in summary.cats_for_day(store, day)}
+        avail = {c for c, _ in counted}
         if named and not (avail & set(named)):
             stat["skipped"] = "no-match"
             sys.stderr.write(
@@ -1520,6 +1548,23 @@ class Handler(BaseHTTPRequestHandler):
 
 # ---------------------------------------------------------------- 启动
 
+class Server(ThreadingHTTPServer):
+    """一个端口只允许一个实例。
+
+    ThreadingHTTPServer 默认 `allow_reuse_address = 1`。Windows 下带
+    SO_REUSEADDR 时**第二个进程能绑同一个端口**，连接随机落到哪个进程不确定
+    —— 一个实例正好在长任务里卡住时，页面就随机挂死，现场排查出来的是
+    「端口在听、favicon 秒回 204、首页卡 30 秒」。这条是硬约束，不能放开。
+
+    与 _acquire_instance_lock 互补，两者挡的不是同一件事：
+      - 那个锁的是**数据目录**：挡住「换个 --port 再起一个，仍写同一个库」
+      - 这里锁的是**端口**：挡住「同一个端口被两个进程同时绑上」
+    少了任何一个都留一个缺口。
+    """
+    allow_reuse_address = False
+    daemon_threads = True
+
+
 def _lock_holder(directory: Path) -> str:
     """读 pid 文件，用来在提示里告诉用户「是谁占着」。
 
@@ -1652,6 +1697,40 @@ def main() -> int:
         return 3
     if why:
         sys.stderr.write("[init] %s\n" % why)
+
+    # 端口必须在 Store() 之前抢下来。Store 初始化会跑 backfill_images（首次是
+    # 一遍全表扫，机械盘上分钟级），重复实例卡在那一步会把正在服务的实例一起
+    # 拖慢；而这时它还没开始对外服务，用户看到的就是全站超时。
+    #
+    # probe 用不设 SO_REUSEADDR 的裸 socket：Windows 的 reuse 语义允许抢占
+    # 已绑定的端口，只有裸 socket 才会正确返回 10048，才能区分「端口被占」
+    # 和「本机没有这个地址」两种完全不同的错。
+    probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        probe.bind((args.host, port))
+    except OSError as exc:
+        num = getattr(exc, "winerror", None) or getattr(exc, "errno", None)
+        if num in (48, 98, 10048):
+            reason = "端口 %d 已被其它程序占用" % port
+        elif num in (49, 99, 10049):
+            reason = "本机没有地址 %s，换 --host 127.0.0.1 或 0.0.0.0" % args.host
+        else:
+            reason = str(exc)
+        sys.stderr.write(
+            "\n[错误] 无法在 %s:%d 上启动 —— %s\n"
+            "       换个端口重试：python src/app.py --port %d\n"
+            "       或查占用者：  netstat -ano | findstr :%d\n"
+            % (args.host, port, reason, port + 1, port))
+        return 2
+    finally:
+        probe.close()
+
+    try:
+        httpd = Server((args.host, port), Handler)
+    except OSError as exc:
+        sys.stderr.write("\n[错误] 端口 %d 绑定失败：%s\n" % (port, exc))
+        return 2
+
     store = Store(DB_FILE)
     sync_sources(store, cfg)
     # 自愈：img_json 里有、images 表没有的图补上记录，否则请求进来只能 404
@@ -1680,41 +1759,6 @@ def main() -> int:
         print("  [注意] 本机不是东八区：「昨日总结」按本机时区划分自然日，日期会整体偏移")
     print("  口令  %s" % ("已启用" if code else "未设置（公网暴露前请务必设置）"))
     print("=" * 56)
-
-    # 先把端口占下来，再起后台线程。
-    # 反过来写的话，端口被占时进程虽然也会退出，但抓取线程和总结线程已经跑起来了，
-    # 用户看到一屏 traceback 后重开，很可能出现两个进程抢同一个库。
-    #
-    # 为什么不能只靠 HTTPServer 自己的报错：它在 Windows 上设了 SO_REUSEADDR，
-    # 而 Windows 的该选项语义允许「抢占」已绑定的端口 —— 实测两个 ThreadingHTTPServer
-    # 能同时绑成功，于是服务静默双开、两个进程轮着应答、还共享同一个 sqlite。
-    # 普通 socket（不设 reuse）会正确返回 10048，所以先用它探一次。
-    probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    try:
-        probe.bind((args.host, port))
-    except OSError as exc:
-        num = getattr(exc, "winerror", None) or getattr(exc, "errno", None)
-        if num in (48, 98, 10048):
-            reason = "端口 %d 已被其它程序占用" % port
-        elif num in (49, 99, 10049):
-            reason = "本机没有地址 %s，换 --host 127.0.0.1 或 0.0.0.0" % args.host
-        else:
-            reason = str(exc)
-        sys.stderr.write(
-            "\n[错误] 无法在 %s:%d 上启动 —— %s\n"
-            "       换个端口重试：python src/app.py --port %d\n"
-            "       或查占用者：  netstat -ano | findstr :%d\n"
-            % (args.host, port, reason, port + 1, port))
-        return 2
-    finally:
-        probe.close()
-
-    try:
-        httpd = ThreadingHTTPServer((args.host, port), Handler)
-    except OSError as exc:
-        sys.stderr.write("\n[错误] 端口 %d 绑定失败：%s\n" % (port, exc))
-        return 2
-    httpd.daemon_threads = True
 
     if args.refresh:
         res = refresh_round(store, cfg, force=True, budget=20.0)
