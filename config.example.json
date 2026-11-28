@@ -1,0 +1,435 @@
+{
+  "port": 8300,
+  "access_code": "",
+  "proxy": "",
+  "fetch_timeout": 8,
+  "fetch_article": true,
+  "page_size": 5,
+  "ttl": {
+    "综合": 600,
+    "时政": 900,
+    "财经": 600,
+    "科技": 900,
+    "数码": 900,
+    "软件": 1800,
+    "国际": 600,
+    "社会": 900,
+    "文化": 1800,
+    "体育": 1200,
+    "健康": 1800,
+    "军事": 900
+  },
+  "img_allow_hosts": [
+    "chinanews.com.cn",
+    "cns.com.cn",
+    "ithome.com",
+    "geekpark.net",
+    "ifanr.com",
+    "appinn.com",
+    "sspai.com",
+    "wallstreetcn.com",
+    "wscnapi.com",
+    "jiemian.com",
+    "solidot.org",
+    "npr.org",
+    "awtmt.com",
+    "mydrivers.com",
+    "twz.com",
+    "leiphone.com",
+    "navalnews.com",
+    "cgtn.com",
+    "sightlinemg.com",
+    "360buyimg.com",
+    "infoq.cn",
+    "geekbang.org",
+    "defenseone.com",
+    "airandspaceforces.com",
+    "alicdn.com"
+  ],
+  "img_cache_mb": 300,
+  "img_max_width": 220,
+  "img_quality": 85,
+  "img_shrink_over": 61440,
+  "sources": [
+    {
+      "id": "chinanews",
+      "name": "中新网",
+      "url": "https://www.chinanews.com.cn/rss/scroll-news.xml",
+      "category": "综合",
+      "priority": 1,
+      "content_selector": "left_zw,current_img_desc"
+    },
+    {
+      "id": "chinanews-china",
+      "name": "中新网·国内",
+      "url": "https://www.chinanews.com.cn/rss/china.xml",
+      "category": "时政",
+      "priority": 2,
+      "content_selector": "left_zw,current_img_desc"
+    },
+    {
+      "id": "chinanews-world",
+      "name": "中新网·国际",
+      "url": "https://www.chinanews.com.cn/rss/world.xml",
+      "category": "国际",
+      "priority": 3,
+      "content_selector": "left_zw,current_img_desc"
+    },
+    {
+      "id": "chinanews-finance",
+      "name": "中新网·财经",
+      "url": "https://www.chinanews.com.cn/rss/finance.xml",
+      "category": "财经",
+      "priority": 3,
+      "limit_items": 20,
+      "content_selector": "left_zw,current_img_desc"
+    },
+    {
+      "id": "chinanews-society",
+      "name": "中新网·社会",
+      "url": "https://www.chinanews.com.cn/rss/society.xml",
+      "category": "社会",
+      "priority": 4,
+      "content_selector": "left_zw,current_img_desc"
+    },
+    {
+      "id": "ithome",
+      "name": "IT之家",
+      "url": "https://www.ithome.com/rss/",
+      "category": "数码",
+      "priority": 2,
+      "feed_body": "full"
+    },
+    {
+      "id": "geekpark",
+      "name": "极客公园",
+      "url": "https://www.geekpark.net/rss",
+      "category": "科技",
+      "priority": 3
+    },
+    {
+      "id": "ifanr",
+      "name": "爱范儿",
+      "url": "https://www.ifanr.com/feed",
+      "category": "数码",
+      "priority": 4
+    },
+    {
+      "id": "appinn",
+      "name": "小众软件",
+      "url": "https://www.appinn.com/feed/",
+      "category": "软件",
+      "priority": 5,
+      "feed_body": "full"
+    },
+    {
+      "id": "sspai",
+      "name": "少数派",
+      "url": "https://sspai.com/feed",
+      "category": "数码",
+      "priority": 5
+    },
+    {
+      "id": "solidot",
+      "name": "Solidot",
+      "url": "https://www.solidot.org/index.rss",
+      "category": "科技",
+      "priority": 4,
+      "feed_full": true
+    },
+    {
+      "id": "wallstreetcn",
+      "name": "华尔街见闻",
+      "url": "https://dedicated.wallstreetcn.com/rss.xml",
+      "category": "财经",
+      "priority": 3
+    },
+    {
+      "id": "jiemian",
+      "name": "界面新闻",
+      "url": "https://a.jiemian.com/index.php?m=article&a=rss",
+      "category": "财经",
+      "priority": 5
+    },
+    {
+      "id": "npr",
+      "name": "NPR",
+      "url": "https://feeds.npr.org/1001/rss.xml",
+      "category": "国际",
+      "priority": 9,
+      "enabled": true,
+      "limit_items": 8,
+      "home": false
+    },
+    {
+      "id": "sputnik-cn",
+      "name": "卫星通讯社",
+      "url": "https://sputniknews.cn/export/rss2/archive/index.xml",
+      "category": "国际",
+      "priority": 3,
+      "limit_items": 25
+    },
+    {
+      "id": "un-news",
+      "name": "联合国新闻",
+      "url": "https://news.un.org/feed/subscribe/zh/news/all/rss.xml",
+      "category": "国际",
+      "priority": 4,
+      "limit_items": 20,
+      "feed_full": true
+    },
+    {
+      "id": "chinanews-sports",
+      "name": "中新网·体育",
+      "url": "https://www.chinanews.com.cn/rss/sports.xml",
+      "category": "体育",
+      "priority": 4,
+      "limit_items": 30,
+      "content_selector": "left_zw,current_img_desc"
+    },
+    {
+      "id": "chinanews-culture",
+      "name": "中新网·文化",
+      "url": "https://www.chinanews.com.cn/rss/culture.xml",
+      "category": "文化",
+      "priority": 5,
+      "limit_items": 30,
+      "content_selector": "left_zw,current_img_desc"
+    },
+    {
+      "id": "chinanews-health",
+      "name": "中新网·健康",
+      "url": "https://www.chinanews.com.cn/rss/health.xml",
+      "category": "健康",
+      "priority": 5,
+      "limit_items": 30,
+      "content_selector": "left_zw,current_img_desc"
+    },
+    {
+      "id": "qbitai",
+      "name": "量子位",
+      "url": "https://www.qbitai.com/feed",
+      "category": "科技",
+      "priority": 5,
+      "limit_items": 10,
+      "content_selector": "article"
+    },
+    {
+      "id": "defensenews",
+      "name": "Defense News",
+      "url": "https://www.defensenews.com/arc/outboundfeeds/rss/",
+      "category": "军事",
+      "priority": 5,
+      "limit_items": 12,
+      "home": false
+    },
+    {
+      "id": "navalnews",
+      "name": "Naval News",
+      "url": "https://www.navalnews.com/feed/",
+      "category": "军事",
+      "priority": 6,
+      "limit_items": 10,
+      "home": false,
+      "enabled": true,
+      "content_selector": "theme-post-content"
+    },
+    {
+      "id": "cgtn",
+      "name": "CGTN",
+      "url": "https://www.cgtn.com/subscribe/rss/section/world.xml",
+      "category": "国际",
+      "priority": 7,
+      "limit_items": 15,
+      "home": false
+    },
+    {
+      "id": "defenseone",
+      "name": "Defense One",
+      "url": "https://www.defenseone.com/rss/all/",
+      "category": "军事",
+      "priority": 6,
+      "limit_items": 10,
+      "home": false,
+      "content_selector": "content-body"
+    },
+    {
+      "id": "twz",
+      "name": "The War Zone",
+      "url": "https://www.twz.com/feed",
+      "category": "军事",
+      "priority": 7,
+      "limit_items": 10,
+      "home": false
+    },
+    {
+      "id": "militarytimes",
+      "name": "Military Times",
+      "url": "https://www.militarytimes.com/arc/outboundfeeds/rss/",
+      "category": "军事",
+      "priority": 5,
+      "limit_items": 10,
+      "home": false
+    },
+    {
+      "id": "defensescoop",
+      "name": "DefenseScoop",
+      "url": "https://defensescoop.com/feed/",
+      "category": "军事",
+      "priority": 6,
+      "limit_items": 10,
+      "home": false
+    },
+    {
+      "id": "airspaceforces",
+      "name": "Air & Space Forces",
+      "url": "https://www.airandspaceforces.com/feed/",
+      "category": "军事",
+      "priority": 6,
+      "limit_items": 10,
+      "home": false
+    },
+    {
+      "id": "sofrep",
+      "name": "SOFREP",
+      "url": "https://sofrep.com/feed/",
+      "category": "军事",
+      "priority": 7,
+      "limit_items": 10,
+      "home": false,
+      "content_selector": "entry-content",
+      "feed_body": "summary"
+    },
+    {
+      "id": "france24",
+      "name": "France 24",
+      "url": "https://www.france24.com/en/rss",
+      "category": "国际",
+      "priority": 6,
+      "limit_items": 15,
+      "home": false,
+      "content_selector": "t-content__body",
+      "fetch_headers": {
+        "Sec-Fetch-Dest": "document",
+        "Sec-Fetch-Mode": "navigate",
+        "Sec-Fetch-Site": "none",
+        "Sec-Fetch-User": "?1",
+        "Upgrade-Insecure-Requests": "1",
+        "Accept-Language": "en-US,en;q=0.9"
+      },
+      "feed_body": "summary"
+    },
+    {
+      "id": "un-news-en",
+      "name": "联合国新闻·英",
+      "url": "https://news.un.org/feed/subscribe/en/news/all/rss.xml",
+      "category": "国际",
+      "priority": 5,
+      "limit_items": 15,
+      "home": false,
+      "feed_full": true
+    },
+    {
+      "id": "almonitor",
+      "name": "Al-Monitor",
+      "url": "https://www.al-monitor.com/rss",
+      "category": "国际",
+      "priority": 7,
+      "limit_items": 10,
+      "home": false,
+      "content_selector": "node__content",
+      "feed_body": "summary"
+    },
+    {
+      "id": "moscowtimes",
+      "name": "Moscow Times",
+      "url": "https://www.themoscowtimes.com/rss/news",
+      "category": "国际",
+      "priority": 7,
+      "limit_items": 12,
+      "home": false,
+      "content_selector": "article__body",
+      "fetch_ua": "curl/8.4.0",
+      "feed_body": "summary"
+    },
+    {
+      "id": "infoq",
+      "name": "InfoQ 中文",
+      "url": "https://www.infoq.cn/feed",
+      "category": "科技",
+      "priority": 5,
+      "limit_items": 12,
+      "content_selector": "ProseMirror"
+    },
+    {
+      "id": "oschina",
+      "name": "开源中国",
+      "url": "https://www.oschina.net/news/rss",
+      "category": "软件",
+      "priority": 6,
+      "limit_items": 15,
+      "feed_full": true
+    },
+    {
+      "id": "leiphone",
+      "name": "雷锋网",
+      "url": "https://www.leiphone.com/feed",
+      "category": "科技",
+      "priority": 5,
+      "limit_items": 12,
+      "content_selector": "lphArticle-detail",
+      "feed_body": "summary"
+    },
+    {
+      "id": "mydrivers",
+      "name": "快科技",
+      "url": "https://rss.mydrivers.com/rss.aspx?Tid=1",
+      "category": "数码",
+      "priority": 4,
+      "limit_items": 15,
+      "feed_body": "full"
+    }
+  ],
+  "translate": {
+    "enabled": true,
+    "max_chars": 3500,
+    "max_tokens": 3000,
+    "timeout": 22,
+    "daily_quota": 0,
+    "api_key": ""
+  },
+  "ai_classify": {
+    "enabled": true,
+    "batch": 20,
+    "max_tokens": 320,
+    "timeout": 20,
+    "daily_quota": 0,
+    "api_key": ""
+  },
+  "prefetch": {
+    "enabled": true,
+    "batch": 8,
+    "hours": 168
+  },
+  "summary": {
+    "enabled": true,
+    "api_key": "",
+    "api_url": "https://api.deepseek.com/anthropic/v1/messages",
+    "model": "deepseek-flash",
+    "pick_tokens": 120,
+    "pick_timeout": 45,
+    "pick_temp": 0.2,
+    "write_tokens": 4200,
+    "write_timeout": 150,
+    "write_temp": 0.35,
+    "prefetch": true,
+    "cats": [
+      "国际",
+      "数码",
+      "军事",
+      "all"
+    ],
+    "batch": 2,
+    "regen_per_day": 2
+  }
+}
