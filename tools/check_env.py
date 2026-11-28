@@ -86,11 +86,13 @@ def check_dirs(data_dir):
         if not os.path.isdir(path):
             try:
                 os.makedirs(path)
-                add(OK, label + "可写", "%s（已创建）" % path)
+                created = "（已创建）"
             except Exception as exc:
                 add(FAIL, label + "可写", "无法创建 %s：%s" % (path, exc),
                     "换个有写权限的位置，或设 NEWS_DATA_DIR 指向可写目录")
                 continue
+        else:
+            created = ""
         if not os.access(path, os.W_OK):
             add(FAIL, label + "可写", "%s 不可写" % path,
                 "不要放在 Program Files / 只读挂载点；或设 NEWS_DATA_DIR")
@@ -105,7 +107,7 @@ def check_dirs(data_dir):
                 add(WARN, label + "可写", "可写，但临时文件删不掉：%s" % os.path.basename(tmp),
                     "手动删掉它即可（不影响运行）")
                 continue
-            add(OK, label + "可写", path)
+            add(OK, label + "可写", path + created)
         except Exception as exc:
             add(FAIL, label + "可写", "%s 写入失败：%s" % (path, exc),
                 "检查目录权限 / 杀毒软件拦截")
