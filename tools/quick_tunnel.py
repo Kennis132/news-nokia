@@ -63,8 +63,16 @@ METRICS_PORT = 20299
 
 
 def log(msg: str = "") -> None:
-    """同时输出到控制台和 data/tunnel.log（日志便于事后排错）。"""
-    print(msg, flush=True)
+    """同时输出到控制台和 data/tunnel.log（日志便于事后排错）。
+
+    控制台那一步允许失败：由系统服务创建进程时（WMI/计划任务）没有可用控制台，
+    stdout 可能是个失效句柄，print 会抛 OSError。那种情况下仍要保证文件里有记录，
+    否则「隧道起不来」事后完全查不到原因。
+    """
+    try:
+        print(msg, flush=True)
+    except (OSError, ValueError, AttributeError):
+        pass
     try:
         with LOG_FILE.open("a", encoding="utf-8") as fh:
             fh.write(msg + "\n")
@@ -302,12 +310,34 @@ def copy_to_clipboard(text: str) -> bool:
         return False
 
 
+def _redirect_console(path: Path) -> None:
+    """把 fd 1/2 指向日志文件，用于「脱离终端运行」。
+
+    由 WMI / 计划任务创建进程时没有控制台，重定向必须在进程内做 ——
+    外边没法给它加 `>>`。失败不致命，log() 还有文件兜底。
+    """
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fh = open(path, "a", encoding="utf-8", errors="replace", buffering=1)
+        os.dup2(fh.fileno(), 1)
+        os.dup2(fh.fileno(), 2)
+        sys.stdout = fh
+        sys.stderr = fh
+    except OSError:
+        pass
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="NokiaWeb Quick Tunnel 启动器")
     parser.add_argument("--port", type=int, default=8000, help="本地服务端口（默认 8000）")
     parser.add_argument("--url", default="", help="直接指定本地源地址，覆盖 --port")
     parser.add_argument("--no-verify", action="store_true", help="跳过公网可达性验证")
+    parser.add_argument("--log", default="",
+                        help="把控制台输出重定向到该文件（脱离终端运行时用）")
     args = parser.parse_args()
+
+    if args.log:
+        _redirect_console(Path(args.log).expanduser())
 
     try:                                       # Windows 控制台中文输出
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")

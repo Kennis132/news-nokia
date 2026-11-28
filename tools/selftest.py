@@ -1000,6 +1000,43 @@ def unit_tests() -> None:
           _wl({"summary": {"cats": ["军事", "军事"]}}) == ["军事"],
           str(_wl({"summary": {"cats": ["军事", "军事"]}})))
 
+    # 单实例锁：判据是**数据目录**，不是端口。
+    # 换个 --port 就能再起一个实例、两个进程指着同一个 news.db —— 这才是
+    # 「服务莫名其妙数据错乱」的来源，而端口探测完全看不见这种情况。
+    _lock_dir = Path(tempfile.mkdtemp(prefix="nn-lock-"))
+    _ok1, _why1 = app._acquire_instance_lock(_lock_dir)
+    _ok2, _why2 = app._acquire_instance_lock(_lock_dir)
+    check("单实例锁：第一个实例拿到锁", _ok1 is True, str(_ok1))
+    check("单实例锁：同一数据目录的第二个被拒", _ok2 is False, str(_ok2))
+    check("单实例锁：拒绝时给出持有者 PID", "PID" in _why2, _why2)
+    check("单实例锁：提示里的 PID 是真实持有者",
+          str(os.getpid()) in _why2, "%s / 期望 %d" % (_why2, os.getpid()))
+    check("单实例锁：锁文件已落在数据目录",
+          (_lock_dir / ".instance.lock").exists(), str(list(_lock_dir.iterdir())))
+    # 立刻释放，否则后面同进程的用例可能被这把锁挡住
+    try:
+        app._INSTANCE_LOCK.close()
+    except Exception:                      # noqa: BLE001
+        pass
+    app._INSTANCE_LOCK = None
+    _ok3, _ = app._acquire_instance_lock(_lock_dir)
+    check("单实例锁：释放后可以再次获取", _ok3 is True, str(_ok3))
+    try:
+        app._INSTANCE_LOCK.close()
+    except Exception:                      # noqa: BLE001
+        pass
+    app._INSTANCE_LOCK = None
+    # 逐项删除而不是 rmtree：这个环境下 rmtree 会被沙箱拦截
+    for _p in _lock_dir.iterdir():
+        try:
+            _p.unlink()
+        except OSError:
+            pass
+    try:
+        _lock_dir.rmdir()
+    except OSError:
+        pass
+
     # 分页：一条要闻是「小标题 + 三行」，**不能被拆到两页**
     # 拆开的后果在功能机上很具体：翻过去看到三段没有标题的残文。
     _secs = [("要闻详述", [])]
@@ -2812,6 +2849,43 @@ def e2e_tests(app_url: str, mock_url: str, data_dir: Path) -> None:
         app._WORKER = _old_worker
     check("预生成：名单为空时退回全做（老配置不受影响）",
           {"文化", "社会", "健康"} <= set(_fw2.calls), str(_fw2.calls))
+
+    # 白名单按中文领域名硬匹配，而领域名来自 sources 的 category。
+    # 名字对不上时后台会**安静地**一个都不排，第二天早上所有领域都显示「未生成」，
+    # 日志里什么都没有 —— 这是最难查的一种故障，所以要求它自己说出来。
+    _fw3 = _FakeWorker()
+    _err_buf = io.StringIO()
+    _old_err = sys.stderr
+    try:
+        app._WORKER = _fw3
+        sys.stderr = _err_buf
+        st3 = app.run_summary_prefetch(
+            st_sm, {"summary": {"enabled": True, "prefetch": True, "api_key": "k",
+                                "cats": ["数字产品"], "batch": 9}})
+    finally:
+        app._WORKER = _old_worker
+        sys.stderr = _old_err
+    check("预生成：名单与当日零交集时标记 no-match",
+          st3.get("skipped") == "no-match", str(st3))
+    check("预生成：零交集不排任何任务", _fw3.calls == [], str(_fw3.calls))
+    check("预生成：零交集留下可查日志（含双方名字）",
+          "零交集" in _err_buf.getvalue() and "数字产品" in _err_buf.getvalue(),
+          _err_buf.getvalue()[:200])
+
+    # 反过来：名单里有一个名字对得上、只是另一个写错了，属于配置手滑，
+    # 不能整轮罢工 —— 对得上的那些照常预生成。
+    _fw4 = _FakeWorker()
+    try:
+        app._WORKER = _fw4
+        st4 = app.run_summary_prefetch(
+            st_sm, {"summary": {"enabled": True, "prefetch": True, "api_key": "k",
+                                "cats": ["社会", "不存在的领域"], "batch": 9}})
+    finally:
+        app._WORKER = _old_worker
+    check("预生成：名单部分命中时不报 no-match",
+          st4.get("skipped") != "no-match", str(st4))
+    check("预生成：部分命中时仍排命中的那个",
+          list(_fw4.calls) == ["社会"], str(_fw4.calls))
 
     code, wl_home = c.get("/summary")
     check("白名单：列表页仍 200", code == 200, str(code))

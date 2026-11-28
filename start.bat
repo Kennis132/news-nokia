@@ -28,7 +28,7 @@ if errorlevel 1 (
     exit /b 1
 )
 
-echo [0/4] 检查 Python 版本 ...
+echo [0/3] 检查 Python 版本 ...
 rem 本项目用到 3.10 的类型注解语法；低于 3.10 时导入阶段就失败，
 rem 而屏幕上只会是一屏 SyntaxError，看不出是版本问题，所以先在这里拦住。
 set "PYOK=0"
@@ -49,7 +49,7 @@ exit /b 1
 echo       版本检查通过
 echo.
 
-echo [1/4] 清理占用 %PORT% 端口的旧进程 ...
+echo [1/3] 清理占用 %PORT% 端口的旧进程 ...
 set "KILLED=0"
 for /f "tokens=5" %%P in ('netstat -ano ^| findstr "LISTENING" ^| findstr ":%PORT% "') do (
     echo       发现进程 PID %%P，正在终止 ...
@@ -59,12 +59,14 @@ for /f "tokens=5" %%P in ('netstat -ano ^| findstr "LISTENING" ^| findstr ":%POR
 if "!KILLED!"=="0" echo       端口空闲，无需处理
 
 echo.
-echo [2/4] 清理其它遗留的 news-nokia 实例（不限端口）...
-powershell -NoProfile -Command "Get-CimInstance Win32_Process | Where-Object { $_.Name -eq 'python.exe' -and $_.CommandLine -like '*news-nokia*' -and $_.CommandLine -like '*app.py*' } | ForEach-Object { Write-Host ('      kill leftover PID ' + $_.ProcessId); Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }" 2>nul
-echo       清理完成。
+rem 这里刻意不再「杀掉所有 news-nokia 实例」。旧写法会把别的端口上正常跑着的
+rem 实例一并杀掉 —— 实测启动 8399 做测试时，8300 上正给手机用的服务被顺手带走，
+rem 表现为「服务莫名其妙掉线」，而启动者根本没打算动它。
+rem 真正的风险是「同一个数据目录被两个进程同时写」，那个由服务自己的
+rem .instance.lock 拦（与端口无关，也不会误伤别的目录里的副本）。
 
 echo.
-echo [3/4] 等待端口释放 ...
+echo [2/3] 等待端口释放 ...
 set /a WAIT=0
 :WAITLOOP
 netstat -ano | findstr "LISTENING" | findstr ":%PORT% " >nul 2>&1
@@ -80,7 +82,7 @@ goto WAITLOOP
 echo       端口已就绪
 
 echo.
-echo [4/4] 启动服务 ...
+echo [3/3] 启动服务 ...
 echo.
 echo       访问地址： http://%HOST%:%PORT%/
 echo       停止服务：在本窗口按 Ctrl+C

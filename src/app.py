@@ -67,6 +67,9 @@ UID_RE = re.compile(r"^[a-f0-9]{32}$")
 IMG_RE = re.compile(r"^[a-f0-9]{12}\.(jpg|jpeg|png|webp|gif|bmp)$")
 BACK_RE = re.compile(r"^/[^/\s][^\s]*$")
 
+# 单实例锁的句柄必须挂在模块级：一旦被 GC 回收，锁就跟着释放了。
+_INSTANCE_LOCK = None
+
 
 def _pos_int(qs: dict, key: str) -> int:
     """从 query 里取正整数。地址栏被手改成 abc 时不该整页 500。"""
@@ -477,6 +480,25 @@ def run_summary_prefetch(store: Store, cfg: dict) -> dict:
     # 白名单过滤放在排序之后、排队之前：只省「预生成」这一笔固定开销，
     # 名单外的领域点开照样能现生成（那条路走 _summary 的 ensure）。
     wl = summary.whitelist(cfg)
+    # 白名单按中文领域名硬匹配，而领域名来自 sources 的 category。
+    # 哪天某个源把「数码」改成「数字产品」，这四个名字就一个都匹配不上，
+    # 表现为「每天早上所有领域都显示未生成」，日志里却什么都没有。
+    # 所以这里主动区分「配置错位」和「今天确实没新闻」：
+    #   前者一个都不存在于当日领域 → 打日志 + 标记 no-match（可事后查）
+    #   后者名字对得上、只是条数不够 → 属于正常，静默跳过
+    if wl is not None:
+        named = [c for c in wl if c != summary.ALL_CAT]
+        avail = {c for c, _ in summary.cats_for_day(store, day)}
+        if named and not (avail & set(named)):
+            stat["skipped"] = "no-match"
+            sys.stderr.write(
+                "[summary] 白名单与当日领域零交集，本轮不预生成。\n"
+                "          名单：%s\n"
+                "          当日：%s\n"
+                "          多半是 summary.cats 里的名字和源配置的 category 对不上，"
+                "改一处即可。\n"
+                % ("、".join(wl), "、".join(sorted(avail)) or "（空）"))
+            return stat
     for cat in cats + [summary.ALL_CAT]:
         if stat["queued"] >= batch:
             break
@@ -1266,6 +1288,16 @@ class Handler(BaseHTTPRequestHandler):
             # 而名单外的东西点了要等十几秒，摆在首屏只会让人误点。
             wl = summary.whitelist(cfg)
             more = (qs.get("more") or [""])[0] == "1"
+            # 名单里的名字与源的分类名对不上时，页面会只剩「全部要闻」一项。
+            # 不解释的话看起来像功能坏了，这里直接说清是配置对不上。
+            if wl is not None and not more:
+                named = [c for c in wl if c != summary.ALL_CAT]
+                avail = {c for c, _ in cats}
+                if named and not (avail & set(named)):
+                    notice = notice or (
+                        "名单里的领域今天都没有新闻（%s）。若长期如此，"
+                        "检查 summary.cats 的名字与源的分类是否一致。"
+                        % "、".join(named))
             if wl is None or more:
                 shown, hidden, show_all = cats, [], True
             else:
@@ -1488,6 +1520,65 @@ class Handler(BaseHTTPRequestHandler):
 
 # ---------------------------------------------------------------- 启动
 
+def _lock_holder(directory: Path) -> str:
+    """读 pid 文件，用来在提示里告诉用户「是谁占着」。
+
+    为什么不直接读锁文件：Windows 的 `LockFile` 是区间锁，一旦锁住，
+    **连本进程的另一个句柄都读不了**（实测 PermissionError），所以要另写一份
+    不加锁的 `.instance.pid`。它只在「锁已被占」时有意义，拿到锁的第一件事
+    就是覆盖它，所以崩溃残留不会误导。
+    """
+    try:
+        text = (directory / ".instance.pid").read_text(encoding="ascii", errors="replace")
+    except OSError:
+        return ""
+    nums = re.findall(r"\d+", text)
+    return nums[0] if nums else ""
+
+
+def _acquire_instance_lock(directory: Path) -> tuple[bool, str]:
+    """独占同一个 data 目录，保证「一个库只有一个写者」。
+
+    为什么端口探测不够：端口和库不是一回事。换个 `--port` 就能再起一个实例，
+    两个进程仍然指着同一个 `data/news.db` —— 重复抓同一批源、sqlite 写锁互相
+    等、最后一次写覆盖前一次，而且**全程没有任何报错**。所以判据必须是数据目录。
+
+    锁随进程生命周期存在，进程被 `taskkill /F` 杀掉时由内核释放，不会留下死锁；
+    锁文件本身留着不删，下次启动直接复用（删了反而有 race）。
+
+    拿不到锁文件（只读介质、权限不足）时**不阻止启动**，只在返回的说明里提示 ——
+    单实例是保护措施，不该变成「换了台机器就打不开」的新故障。
+    """
+    global _INSTANCE_LOCK
+    path = directory / ".instance.lock"
+    try:
+        path.touch(exist_ok=True)
+        fh = open(path, "r+b")
+    except OSError as exc:
+        return True, "无法创建锁文件（%s），已跳过单实例检查" % exc
+
+    try:
+        fh.seek(0)
+        if os.name == "nt":
+            import msvcrt
+            msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        holder = _lock_holder(directory)
+        fh.close()
+        return False, ("（PID %s）" % holder) if holder else "（PID 未知）"
+
+    _INSTANCE_LOCK = fh
+    # PID 写到独立文件：区间锁会把锁文件自身锁成不可读，写在那里等于没写。
+    try:
+        (directory / ".instance.pid").write_text(str(os.getpid()), encoding="ascii")
+    except OSError:
+        pass
+    return True, ""
+
+
 def _harden_stdio() -> None:
     """保证「打印中文」这件事在任何控制台上都不会把进程搞死。
 
@@ -1541,6 +1632,26 @@ def main() -> int:
         _AUTH_TOKEN = auth_token(code)
 
     DATA_DIR.mkdir(parents=True, exist_ok=True)
+    # 先抢库，再抢端口，最后才起后台线程。
+    # 顺序很重要：抓取线程和总结线程一旦跑起来就会写库，此时才发现端口冲突，
+    # 用户重开一次就是两个进程抢同一个 sqlite。
+    ok, why = _acquire_instance_lock(DATA_DIR)
+    if not ok:
+        sys.stderr.write(
+            "\n[错误] 数据目录 %s 上已经有一个实例在跑%s —— 这个进程不再启动。\n"
+            "       同一个库被两个进程同时写会互相抢锁、重复抓同一批源，\n"
+            "       所以这里直接退出，而不是让两个实例轮流应答。\n"
+            "\n"
+            "       想再开一个（比如换端口做测试）：\n"
+            "         换一个数据目录，两边就互不干扰 ——\n"
+            "         cmd:  set NEWS_DATA_DIR=D:\\tmp\\news2 && python src\\app.py --port 8399\n"
+            "         sh :  NEWS_DATA_DIR=/tmp/news2 python src/app.py --port 8399\n"
+            "       只想重启：先在任务管理器结束那个 python.exe（或关掉它的窗口）\n"
+            % (DATA_DIR, why)
+        )
+        return 3
+    if why:
+        sys.stderr.write("[init] %s\n" % why)
     store = Store(DB_FILE)
     sync_sources(store, cfg)
     # 自愈：img_json 里有、images 表没有的图补上记录，否则请求进来只能 404

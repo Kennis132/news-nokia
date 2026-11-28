@@ -23,7 +23,7 @@
 （详见下面「为什么必须服务端缩图」）。
 
 ```bash
-# 双击 start.bat（会先杀掉占用 8300 的旧进程，再启动）
+# 双击 start.bat（只清理占用 8300 的旧进程；别的端口上的实例不受影响）
 # 或手工：
 python src/app.py --host 127.0.0.1 --port 8300
 ```
@@ -45,6 +45,80 @@ python src/app.py --host 127.0.0.1 --port 8300
 
 ---
 
+## 换台机器部署
+
+所有路径都从 `src/app.py` 的位置推出来，不依赖工作目录，拷到哪都能跑。三步：
+
+```bash
+# 1) 先自检（Python 版本 / 控制台编码 / 时区 / 目录写权限 / SQLite / 端口 / Pillow / 出网）
+python tools/check_env.py
+
+# 2) 有问题按提示修；通过后启动
+python src/app.py --host 127.0.0.1 --port 8300
+#    或双击 start.bat（Windows）
+```
+
+`check_env.py` 退出码 1 表示有必修项。它刻意用最老的语法写成，所以在
+「Python 版本太低、主程序根本起不来」的机器上，它自己还能跑出诊断。
+
+**数据要不要带走**：只拷代码可以全新开始（首次启动自动生成 `data/config.json`）。
+要带阅读记录与已抓文章，把整个 `data/` 一起拷 —— 但 `data/config.json` 里有
+API Key，拷给别人前先清空。
+
+**换数据目录**（同时跑两份副本时）：
+
+```bash
+set NEWS_DATA_DIR=D:\news2        # cmd
+export NEWS_DATA_DIR=/opt/news2   # bash
+```
+
+**同一个数据目录只允许一个实例**：启动时锁 `data/.instance.lock`，第二个进程
+直接退出并报出持有者 PID。判据是数据目录而不是端口 —— 换个 `--port` 照样能起
+第二个实例，两个进程指着同一个 `news.db` 会互相抢锁、重复抓源，而端口探测
+看不见这种情况。要并行跑两份，给它们不同的 `NEWS_DATA_DIR`。
+
+**常见故障**
+
+| 现象 | 原因 | 处理 |
+|---|---|---|
+| 双击 start.bat 一闪就退 | Python 低于 3.10，或控制台编码表示不了中文 | 装 3.12+；或改用命令行看报错 |
+| `[错误] 需要 Python 3.10 或更高版本` | PATH 指向旧解释器 | `py -3.12 src/app.py --port 8300` |
+| `[错误] 端口 8300 已被其它程序占用` | 旧实例没退 / 别的程序占着 | `netstat -ano \| findstr :8300` 查出 PID 再结束 |
+| `[错误] 数据目录 … 已经有一个实例在跑` | 同一数据目录双开 | 结束那个 PID，或换 `NEWS_DATA_DIR` |
+| 「昨日总结」的日期整体偏移 | 本机不是东八区 | 启动横幅会告警；日期按本机时区划分 |
+| 控制台中文变问号 | 编码问题，不是服务问题 | 不影响浏览器与手机访问 |
+
+**非 Windows**：`src/app.py`、`tools/check_env.py` 只用标准库，直接
+`python src/app.py --port 8300` 即可。`start.bat` / `tunnel.bat` 是 Windows 专用；
+`tools/quick_tunnel.py` 在非 Windows 上走 `ps` / `lsof` / `ss` 分支，
+**这条路径逻辑正确但未在真机验证**。
+
+### 让它长期跑（不随终端关闭而退出）
+
+在终端窗口里启动的进程，窗口一关就没了；挂在脚本自己的后台任务里也一样。
+表现是「早上起来手机打不开，`service.log` 最后一行还停在昨晚」，且没有报错。
+要真正常驻，得让**系统服务**去创建进程：
+
+```powershell
+$py   = (Get-Command python).Source
+$root = 'E:\Projects\NokiaWeb\news-nokia'
+
+# 服务：输出在进程内重定向到 data\service.log
+([wmiclass]"Win32_Process").Create(
+  '"' + $py + '" "' + $root + '\tools\run_service.py" --host 127.0.0.1 --port 8300', $root)
+
+# 隧道：--log 让它自己把控制台输出写进文件
+([wmiclass]"Win32_Process").Create(
+  '"' + $py + '" "' + $root + '\tools\quick_tunnel.py" --port 8300 --log "' + $root + '\data\tunnel_console.log"', $root)
+```
+
+怎么确认真的脱离了终端：查这个 PID 的 `ParentProcessId`，
+是 `WmiPrvSE.exe` → 已脱离；是 `explorer.exe` / `cmd.exe` / `powershell.exe` → 还挂着。
+
+停止：`Stop-Process -Id <PID> -Force`（服务被杀时单实例锁由内核自动释放）。
+
+---
+
 ## 目录
 
 ```
@@ -60,10 +134,12 @@ news-nokia/
 │  └─ compat.py     时间格式、文本清洗、Cookie、SSRF 校验
 ├─ data/            运行时数据（config.json / news.db / img/），不进版本库
 ├─ tools/
-│  ├─ selftest.py         端到端自测（离线，283 项）
+│  ├─ selftest.py         端到端自测（离线，600+ 项）
+│  ├─ check_env.py        换机部署前环境自检
+│  ├─ run_service.py      独立进程入口（脱离终端，输出进 service.log）
 │  ├─ feed_probe.py       新闻源健康巡检
 │  ├─ operamini_probe.py  兼容性审计
-│  ├─ quick_tunnel.py     公网隧道
+│  ├─ quick_tunnel.py     公网隧道（--log 可脱离终端）
 │  └─ build_package.py    发布包构建（含凭据反向扫描）
 ├─ docs/
 ├─ start.bat  tunnel.bat
