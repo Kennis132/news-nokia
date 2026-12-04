@@ -178,6 +178,7 @@ news-nokia/
 | `feed_full` 源 | Solidot 原文页只有版权与 ICP 备案、联合国新闻 406 —— 这些源的 feed 就是全部，配置 `feed_full: true` 后不再抓原文。**开源中国不属于这类**：它的 feed 内容是被截断的（50/50 条都以 `...` 收尾），原文页虽是 SPA 空壳，但换 Googlebot UA 能拿到 2000+ 字全文，所以改配 `fetch_ua` 抓原文 |
 | 省略号截断守卫 | `feed_full` 与「feed 自带全文」两条捷径都必须先过 `is_truncated()`：**以 ASCII 三点 `...` 收尾的正文一律不算全文**，退回「待抓原文」。中文正文用「……」收尾是正常修辞，只认三个英文句点。不修的话，配了 `feed_full` 的源会永远只显示前半句 |
 | 电头/导语补捞 | 卫星社把电头放在 `article__announce-text`，而它的父级 `article__header` 在正文黑名单里（用来剪标题/日期/作者）—— 整棵子树被剪，正文直接从第二段开始。现在剪之前先把里面的导语捞出来，并保证它排在正文第一段。同层有多个候选时优先「干净」的那个（不含图片署名、不带 `<img>`），否则会把「© Sputnik / …」这类图注当电头 |
+| 重复摘要段 | 开源中国换 Googlebot UA 抓回的页面，正文前多挂一个 div，里面是整篇正文**去掉所有空白、中途被截断**的版本。它和后面几段内容重复，但空白与断句都不同，`_dedupe` 的整段比对抓不到 —— 用户点开先看到 800 字没有标点、结尾是「——」的重复文字。现在 `_drop_leading_digest()` 按三条判据删除：首段 ≥100 字、去空白与标点后是后续各段拼接的前缀、且原文不以句末标点收尾（完整句子会收尾，被截断的摘要不会） |
 | 插图黑名单 | 二维码（`qr-code` / `qrcode` / `erweima`）、分享按钮、`wechat.png`、`cn-license.png`、`.svg` 一律不收。同时排除长在推荐位/侧栏/页脚容器里的图（`article__article` / `sidebar` / `footer` …）。存量文章可用 `tools/clean_bodies.py --only imgs` 就地清理，不必重抓 |
 | 插图去重 | 同一张图的不同尺寸只留一张：`_a700x398` / `-630x354` 这类**后缀**式与 `wc200x133_` 这类**前缀**式都归一到同一个 key，**优先保留不带尺寸后缀的原图**（服务端会缩，原图质量更好，也省一个图位） |
 | 重抓工具 | `python tools/refetch_bodies.py --source <id> [--blank-only] [--yes]`：按源重置 `state=3` 让后台重抓（默认 dry-run） |
@@ -213,12 +214,12 @@ news-nokia/
 ## 自测
 
 ```bash
-python tools/selftest.py        # 离线，起 mock 上游，562 项
+python tools/selftest.py        # 离线，起 mock 上游，565 项
 python tools/selftest.py -v     # 逐条打印
 ```
 
 自测完全离线：在临时目录里起一个 mock 上游（RSS / 文章页 / 图片 / **假模型接口**），
-把 app 作为子进程拉起来，用 Opera Mini UA + Cookie 会话跑完整链路。当前 **562 项全通过**，覆盖：
+把 app 作为子进程拉起来，用 Opera Mini UA + Cookie 会话跑完整链路。当前 **565 项全通过**，覆盖：
 
 - 六档时间格式、指纹归一、文本折行、URL 裸 `&` 保留
 - 域名白名单（含「相似域不可蒙混」）、私网 IP 判定

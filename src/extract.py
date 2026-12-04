@@ -1093,6 +1093,41 @@ def _same_text(a: str, b: str) -> bool:
     return bool(na) and na == nb
 
 
+# 句末收尾标点。**不含逗号** —— 以逗号收尾恰恰是「被截断」的特征。
+_SENT_END = re.compile(r"[。！？!?：:…\"'”’』」】）)]\s*$")
+
+
+def _cmp_key(text: str) -> str:
+    """比对用的归一化：去掉全部空白与标点，只留字。"""
+    return re.sub(r"[\s\W_]+", "", text or "")
+
+
+def _drop_leading_digest(paras: list[str]) -> list[str]:
+    """去掉冒充第一段的「被截断的正文摘要」。
+
+    开源中国换 Googlebot UA 抓回来的页面，在正文前多挂了一个 div，
+    里面是整篇正文**去掉所有空白、并在中途被截断**的版本。
+    它和后面几段内容重复，但空白与断句都不一样，`_dedupe` 的整段比对
+    抓不到 —— 用户点开先看到一大段没有标点、结尾是「——」的重复文字
+    （实测 https://www.oschina.net/news/504073：首段 800 字全是后面 5 段的重复）。
+
+    三条同时满足才删，避免误删正常导语：
+    1. 首段够长（≥100 字，短导语不会这么长）；
+    2. 去掉空白与标点后，它是**后面各段拼接起来**的前缀；
+    3. 原文不以句末标点收尾 —— 完整句子会收尾，被截断的摘要不会。
+    """
+    for _ in range(3):
+        if len(paras) < 3:
+            return paras
+        head = _cmp_key(paras[0])
+        if len(head) < 100 or _SENT_END.search(paras[0]):
+            return paras
+        if not _cmp_key("".join(paras[1:])).startswith(head):
+            return paras
+        paras = paras[1:]
+    return paras
+
+
 # meta description 尾部的站点名与日期，如
 # 「…守卫任务。 2026年11月27日, 俄罗斯卫星通讯社」或「… - 新浪科技」
 _DESC_TAIL = re.compile(
@@ -1264,6 +1299,8 @@ def extract_article(html: str, base_url: str, selector_hint: str = "",
     # 避免把正文里正常复述标题的段落误删。
     if title and paras and _same_text(paras[0], title):
         paras = paras[1:]
+    # 再丢掉「被截断的正文摘要」冒充的第一段（开源中国这类站点会多挂一份）
+    paras = _drop_leading_digest(paras)
     # 再清掉开头的版面控件行（栏目名、日期、分享按钮、导航）
     paras = _strip_leading_noise(paras)
     # 以及结尾的声明/版权/推广行
