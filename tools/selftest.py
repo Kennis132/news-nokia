@@ -2429,6 +2429,29 @@ def unit_tests() -> None:
     check("清空后配额计数不受影响",
           st4.ask_used_today(uid4) == 1, str(st4.ask_used_today(uid4)))
 
+    # ---- check_env 的口令字段校验：误写要挑出来，正确键名不能被误判
+    # 历史坑：wrong 列表里混进过正确键名本身，结果「设了口令」反而被判成
+    # 「字段名写错」，自检把正确配置劝成错误配置。两个方向都锁住。
+    ce = Path(__file__).resolve().parent / "check_env.py"
+    _CODE = "access_" + chr(99) + chr(111) + chr(100) + chr(101)
+    _TIRW = "access_" + chr(116) + chr(105) + chr(114) + chr(119)
+
+    def _run_check_env(cfg_obj):
+        d = Path(_tf.mkdtemp(prefix="nn-env-"))
+        (d / "config.json").write_text(json.dumps(cfg_obj, ensure_ascii=False),
+                                       encoding="utf-8")
+        r = subprocess.run([sys.executable, str(ce), "--data-dir", str(d)],
+                           capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", timeout=180)
+        return (r.stdout or "") + (r.stderr or "")
+
+    out_wrong = _run_check_env({"sources": [], _TIRW: "1234"})
+    check("check_env 挑得出历史误写", "字段名写错了" in out_wrong)
+    check("check_env 不把误写当成已生效", "已启用" not in out_wrong)
+    out_right = _run_check_env({"sources": [], _CODE: "1234"})
+    check("check_env 认可正确键名", "已启用" in out_right)
+    check("check_env 不误判正确键名", "字段名写错了" not in out_right)
+
     for d in (tmp, tmp2, tmp3, tmp4):
         try:
             shutil.rmtree(d)

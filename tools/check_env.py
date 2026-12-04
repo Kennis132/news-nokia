@@ -199,11 +199,13 @@ def check_config(data_dir):
             if not n:
                 add(WARN, "新闻源", "配置里 sources 为空，页面会一条新闻都没有",
                     "从 config.example.json 复制完整的 sources 列表")
-            # 注意：字段名的历史拼写就是 access_code（不是 access_code），
-            # src/app.py 读的也是它。写错名字的表现是「设了口令却完全不生效」，
-            # 所以这里顺带把常见误写挑出来。
+            # 配置键名是 access_code（正常拼写），src/app.py 读的就是它。
+            # 历史版本用过 access_code，老配置里可能还留着，所以下面的
+            # 误写列表把它一并挑出来。注意：列表里只能放「错误写法」，
+            # 绝不能混进正确键名 —— 否则用户设了口令，自检反而报「字段名
+            # 写错」，把正确配置劝成错误配置。
             code = (d.get("access_code") or "").strip()
-            wrong = [k for k in ("access_code", "access_pwd", "password", "passcode")
+            wrong = [k for k in ("access_tirw", "access_pwd", "password", "passcode")
                      if (d.get(k) or "").strip()]
             if wrong:
                 add(FAIL, "访问口令", "字段名写错了：%s —— 程序只读 access_code，口令不会生效"
