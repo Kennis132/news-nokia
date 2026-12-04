@@ -32,3 +32,6 @@ Thumbs.db
 # 编辑器
 .idea/
 .vscode/
+
+# 归档的运行期数据（体积大、非代码）
+docs/_archive/*.json

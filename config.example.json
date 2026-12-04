@@ -368,7 +368,7 @@
       "category": "软件",
       "priority": 6,
       "limit_items": 15,
-      "feed_full": true
+      "fetch_ua": "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)"
     },
     {
       "id": "leiphone",
@@ -411,25 +411,11 @@
     "batch": 8,
     "hours": 168
   },
-  "summary": {
-    "enabled": true,
+  "model": {
     "api_key": "",
     "api_url": "https://api.deepseek.com/anthropic/v1/messages",
     "model": "deepseek-flash",
-    "pick_tokens": 120,
-    "pick_timeout": 45,
-    "pick_temp": 0.2,
-    "write_tokens": 4200,
-    "write_timeout": 150,
-    "write_temp": 0.35,
-    "prefetch": true,
-    "cats": [
-      "国际",
-      "数码",
-      "军事",
-      "all"
-    ],
-    "batch": 2,
-    "regen_per_day": 2
+    "max_tokens": 500,
+    "timeout": 20
   }
 }

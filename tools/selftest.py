@@ -48,7 +48,6 @@ import translate       # noqa: E402
 import render          # noqa: E402
 from store import Store  # noqa: E402
 import store as store_mod  # noqa: E402
-import summary             # noqa: E402
 
 VERBOSE = "-v" in sys.argv
 RESULTS: list[tuple[bool, str, str]] = []
@@ -277,43 +276,7 @@ class MockHandler(BaseHTTPRequestHandler):
             return
 
         sys_txt = payload.get("system", "")
-        if "每日要闻筛选" in sys_txt:
-            # 阶段 A 选材：只回一行编号（第 2 行「缺：」也测验解析）
-            text = "1,2,3,4,5,6\n缺：无"
-        elif "每日简报" in sys_txt:
-            # 阶段 B 撰写：四节齐全 + 〔编号〕＋三行结构 + 一段没有标签的正文。
-            # **必须写够 400 字以上**：summary.MIN_OK_CHARS 就是按「一篇真总结
-            # 不可能只有两句话」定的，mock 写短了会被判成生成失败 ——
-            # 这不是测试写错，而是那条校验在正常工作。
-            text = ("【今日概览】\n"
-                    "模拟概览：第一件事与第二件事同时发生，构成今天的主线，"
-                    "两件事分别指向不同的方向，但都在同一个时间窗内落地，"
-                    "读者需要连着看才能理解它们之间的关系。\n\n"
-                    "【要闻详述】\n"
-                    "· 测试要闻甲〔1〕\n"
-                    "发生了什么：甲事件在今天发生，涉及多个方面，相关方已经作出回应，"
-                    "现场处置正在进行，后续安排将在几天内公布。\n"
-                    "关键细节：涉及一百人与三处设施，数字来自材料，期限为三年，"
-                    "金额折合七亿元，参与方共四方。\n"
-                    "影响与后续：后续看相关方的正式回应，以及是否会有第三方介入评估。\n\n"
-                    "· 测试要闻乙〔2〕\n"
-                    "发生了什么：乙事件同日出现，与甲事件在时间上前后相接，"
-                    "但两者没有直接因果关系，属于同期发生的独立事件。\n"
-                    "关键细节：涉及两个部门与一条产线，产能约占全行业的百分之十二。\n"
-                    "影响与后续：影响集中在供应链上游，下游短期不受波及。\n\n"
-                    "· 测试要闻丙〔3〕\n"
-                    "发生了什么：丙事件在傍晚披露，由主管部门对外通报，"
-                    "通报内容涵盖处置进展与责任划分。\n"
-                    "关键细节：通报共列出四项措施，涉及两家企业与一名负责人。\n"
-                    "影响与后续：后续看整改验收的时间点。\n\n"
-                    "【其他动态】\n"
-                    "· 一条不带标签的补充动态，只写事实不带评价。\n"
-                    "· 另一条补充动态，同样控制在一行以内。\n"
-                    "· 第三条补充动态，用于验证多行渲染。\n"
-                    "【值得关注】\n"
-                    "· 明天上午有表决，结果将决定后续走向。\n"
-                    "· 本周内会公布一份评估报告。")
-        elif "越界" in user:
+        if "越界" in user:
             text = "越界编号测试。\n相关：99, 1"
         elif "给每条选一个类别" in payload.get("system", ""):
             # AI 分类请求。按输入行数回一批「序号 类别」，
@@ -660,6 +623,14 @@ def unit_tests() -> None:
           extract._strip_leading_noise(["Military News"]) == ["Military News"])
 
     check("日期行被识别为元信息", extract._is_meta_line("2026-11-22 09:35"))
+    # 卫星社推荐位的时间行是「11月27日, 20:30」—— 逗号必须允许，
+    # 否则这行既不被当元信息、也不被判脏，永远留在正文尾部。
+    for _dl in ("11月27日, 20:30", "11月27日，20:30", "11月27日 20:30",
+                "11月27日", "2026年11月27日, 20:30",
+                "2026年11月27日, 18:08 (更新: 2026年11月28日, 06:26)"):
+        check("日期时间行被识别：%s" % _dl[:24], extract._is_meta_line(_dl), _dl)
+    check("带日期时间的正文不算元信息",
+          not extract._is_meta_line("11月27日，该县林业局发布情况通报：已立案调查。"))
     check("阅读时长行被识别为元信息",
           extract._is_meta_line("本文字数：4246 字 阅读完需：约 14 分钟"))
     check("cookie 同意条被识别为元信息", extract._is_meta_line(
@@ -783,6 +754,74 @@ def unit_tests() -> None:
               "https://i2.chinanews.com.cn/simg/hd/2026/11/28/82b51c9839df.jpg",
               "http://x/") != "")
 
+    # ---- 二维码/分享/许可图（2026-12-04 修复）
+    # 真实病灶：界面新闻每篇正文里都有「下载APP」推广块，图是 qr-code-s.jpg；
+    # 旧词表只写了 `qrcode`，带连字符的写法漏过，每篇白占一个图位。
+    # 卫星社页脚另有 i/wechat.png 与 i/sites/cn/cn-license.png（实测 209 张）。
+    for junk in ("https://a.jiemian.com/_nuxt/img/qr-code-s.jpg",
+                 "https://cdnn1.img.sputniknews.cn/i/wechat.png",
+                 "https://cdnn1.img.sputniknews.cn/i/sites/cn/cn-license.png",
+                 "https://x/static/share-btn.png",
+                 "https://x/erweima_200.png"):
+        check("二维码/分享/许可图被过滤：%s" % junk.rsplit("/", 1)[-1][:20],
+              extract._norm_image_url(junk, "http://x/") == "")
+    # 反例：正文里提到「二维码」的图不是二维码图，文件名带 qr 才拦
+    check("普通配图不因正文提二维码被误删",
+          extract._norm_image_url("https://x/2026/11/28/photo-82b51c.jpg",
+                                  "http://x/") != "")
+
+    # ---- 同一张图的尺寸变体去重（2026-12-04 新增）
+    # 真实病灶：界面新闻把同一张主图发两遍（`_a700x398` 缩略 + 原图），
+    # 少数派用 `-630x354` 后缀 —— 一张正文图占掉两个图位，功能机上白下一遍。
+    check("尺寸后缀 _a700x398 被识别",
+          extract._is_sized("https://x/1795_9f3c_a700x398.jpg"))
+    check("尺寸后缀 -630x354 被识别",
+          extract._is_sized("https://x/ridge-maxresdefault-22-630x354.jpg"))
+    check("无尺寸后缀的原图不被误判",
+          not extract._is_sized("https://x/1795_9f3c.jpg"))
+    check("同一张图两种尺寸归到同一 key",
+          extract._img_key("https://x/1795_9f3c_a700x398.jpg")
+          == extract._img_key("https://x/1795_9f3c.jpg"),
+          extract._img_key("https://x/1795_9f3c_a700x398.jpg"))
+    check("不同目录的图不会被误合并",
+          extract._img_key("https://x/a/1795_9f3c_a700x398.jpg")
+          != extract._img_key("https://x/b/1795_9f3c.jpg"))
+    check("扩展名大小写不影响 key",
+          extract._img_key("https://x/a/1795.JPG")
+          == extract._img_key("https://x/a/1795.jpg"))
+
+    # 端到端：缩略版排在前面时，必须被后面的原图替换掉
+    SIZE_DUP = """<html><body><div class="article__body">
+      <div class="article__block">
+        <img src="https://x/1795_9f3c_a700x398.jpg">
+        <img src="https://x/1795_9f3c.jpg">
+        <img src="https://x/other-1.jpg">
+        <p>正文第一段，交代事件经过与各方反应，内容完整。</p>
+      </div></div></body></html>"""
+    _bd, _imgs = extract.extract_article(SIZE_DUP, "http://x/sd2.html")
+    check("尺寸变体只留一张", len(_imgs) == 2, str([i["u"] for i in _imgs]))
+    check("优先保留原图（不带尺寸后缀）",
+          any(i["u"].endswith("1795_9f3c.jpg") for i in _imgs),
+          str([i["u"] for i in _imgs]))
+
+    # ---- 推荐位/侧栏里的图（2026-12-04 新增）
+    # 不能用 BAD_BLOCK 判：那里面有 article__header，而卫星社本文主图恰在
+    # article__header → article__announce → media 里，用它会把主图一起干掉。
+    JUNK_BOX = """<html><body><div class="article__body">
+      <div class="article__block"><div class="article__media">
+        <img src="https://x/main-ok.jpg"></div>
+        <p>正文第一段，交代事件经过与各方反应，内容完整。</p></div>
+      <div class="article__article"><div class="article__media">
+        <img src="https://x/other-news-thumb.jpg"></div>
+        <p>别的新闻标题</p></div>
+      </div></body></html>"""
+    _bd2, _imgs2 = extract.extract_article(JUNK_BOX, "http://x/jb.html")
+    check("推荐位容器里的图被排除",
+          not any("other-news-thumb" in i["u"] for i in _imgs2),
+          str([i["u"] for i in _imgs2]))
+    check("正文区主图保留", any("main-ok" in i["u"] for i in _imgs2),
+          str([i["u"] for i in _imgs2]))
+
     # ---- 整行去重：同一段图注被写 3~6 遍（中新网图集 feed 的实际情况）
     dup_body = "图为比赛现场。杨孝永 摄\n图为比赛现场。杨孝永 摄\n图为比赛现场。杨孝永 摄"
     check("重复整行被去重", extract.dedupe_lines(dup_body).count("\n") == 0,
@@ -823,6 +862,45 @@ def unit_tests() -> None:
     check("只有一段时不清理结尾",
           extract._strip_trailing_noise(["广告声明：xxx"]) == ["广告声明：xxx"])
 
+    # ---- 尾部清理三处修复（2026-12-04）
+    # (1) _cut_at_end_marker 上界原为 n-1：边界行恰好是最后一行时永远扫不到。
+    #     卫星社正文末尾就是「© 2026 Sputnik (卫星社) …」，实测怎么都不会被截掉。
+    _cut = ["正文第一段。", "正文第二段。", "正文第三段。",
+            "正文第四段。", "© 2026 Sputnik (卫星社) 版权所有"]
+    check("边界行在最后一行时也能截掉",
+          extract._cut_at_end_marker(_cut) == _cut[:4], str(_cut))
+    # 少于 5 段不动（导语区保护）
+    check("段落太少时不截断",
+          extract._cut_at_end_marker(["正文一段。", "© 版权"]) == ["正文一段。", "© 版权"])
+
+    # (2) 长版权行逃逸：原先 len>60 的闸门排在 FOOTER_LINE 之前，
+    #     卫星社那条连 ICP 备案号一起有 90 字，直接被长度闸门放行。
+    _long_copyright = ("上海界面财联社科技股份有限公司 版权所有 © 2014-2026 JIEMIAN.COM "
+                       "沪ICP备14035996号 互联网新闻信息服务许可证：31120170001")
+    check("长版权行被识别为元信息（%d 字）" % len(_long_copyright),
+          extract._is_meta_line(_long_copyright), _long_copyright[:40])
+    # 反例：长正文段落带「版权」二字不能被误删
+    _real_long = ("该影片的版权方表示，此次授权覆盖了包括中国大陆、港澳台在内的多个地区，"
+                  "后续还将扩展到东南亚市场，具体条款仍在协商之中。")
+    check("含「版权」的长正文段落不被误删",
+          not extract._is_meta_line(_real_long), _real_long[:30])
+
+    # (3) 分享条：卫星社每篇末尾「公众号小程序WeChatWeiboBilibili」（实测 37 条）
+    for bar in ("公众号小程序WeChatWeiboBilibili",
+                "分享到：微信 微博 QQ空间",
+                "分享至"):
+        check("分享条被识别：%s" % bar[:12],
+              extract._is_junk_tail_line(bar), bar)
+    # 反例：正文里提到平台名不算分享条（IT之家、华尔街见闻都有这种段落）
+    check("正文提到微信不被当分享条",
+          not extract._is_junk_tail_line(
+              "微信方面表示，该功能将在下个版本推送给全部用户，"
+              "目前已在小范围灰度测试中，覆盖约十万名用户。"))
+    check("长句含多个平台名不被当分享条",
+          not extract._is_junk_tail_line(
+              "抖音、小红书与B站等平台近期陆续上线了类似功能，"
+              "各家在产品形态上的差异正在逐渐缩小。"))
+
     # ---- meta description 兜底：页面无正文时（视频/图集页）至少给一句导语
     # 真实病灶：卫星社有一类页面正文只在视频里，HTML 除标题外没有任何段落，
     # feed 也不给摘要 → 用户点开是完全空白，只显示「正文抓取失败」。
@@ -853,6 +931,148 @@ def unit_tests() -> None:
     body_em, _ = extract.extract_article(EMPTY_HTML, "http://x/em.html")
     check("无 description 时不硬造内容", body_em == "", repr(body_em[:40]))
 
+    # ---- 电头/导语补捞（2026-12-04 修复）
+    # 真实病灶：卫星社把电头放在 <div class="article__announce-text">，
+    # 而它的父级 article__header 在 BAD_BLOCK 里（用来剪标题/日期/作者），
+    # 整棵子树被剪 → 正文直接从第二段开始，用户看不到这条新闻最核心的那句。
+    # 实测 56/109 条（51%）都丢了电头。
+    LEAD_HTML = """<html><body><div class="article">
+      <div class="article__header">
+        <h1>普京：彼尔姆号将入列太平洋舰队</h1>
+        <div class="article__announce">
+          <div class="article__announce-media"><img src="https://x/lead.jpg"></div>
+          <div class="article__announce-text">俄罗斯卫星通讯社莫斯科11月28日电 俄罗斯总统普京表示，彼尔姆号核潜艇近期将入列太平洋舰队。</div>
+        </div>
+        <div class="article__info">2026年11月28日</div>
+      </div>
+      <div class="article__body">
+        <div class="article__text">普京在会议上说，该潜艇已完成全部试验。</div>
+        <div class="article__text">他同时提到，太平洋舰队还将接收新的舰艇。</div>
+      </div></div></body></html>"""
+    body_lead, imgs_lead = extract.extract_article(
+        LEAD_HTML, "http://x/lead.html", title="普京：彼尔姆号将入列太平洋舰队")
+    check("电头段落被补回正文", "俄罗斯卫星通讯社莫斯科11月28日电" in body_lead,
+          body_lead[:80])
+    check("电头排在正文最前", body_lead.startswith("俄罗斯卫星通讯社莫斯科11月28日电"),
+          body_lead[:60])
+    check("电头不重复出现", body_lead.count("11月28日电") == 1, body_lead[:120])
+    check("标题没被当成电头混进来",
+          not body_lead.split("\n")[0].startswith("普京：彼尔姆号"),
+          body_lead[:60])
+    check("article__header 里的主图仍被保留",
+          any("lead.jpg" in i["u"] for i in imgs_lead),
+          str([i["u"] for i in imgs_lead]))
+
+    # 层级选择：article__announce 里裹着图片与署名，article__announce-text 才是干净电头
+    _lead_tree = extract.build_tree(LEAD_HTML)
+    _hdr = [d for d in _lead_tree.find_all("div")
+            if "article__header" in d.cls_id()][0]
+    check("_harvest_lead 取最深层的干净节点",
+          extract._harvest_lead(_hdr).startswith("俄罗斯卫星通讯社莫斯科"),
+          repr(extract._harvest_lead(_hdr)[:40]))
+    # 太短的（<20 字）不当导语，避免把「编者按」这类标签捞进来
+    _short = extract.build_tree('<div class="article__header">'
+                                '<div class="article__announce-text">短导语</div>'
+                                '</div>')
+    check("过短的 announce 不当电头",
+          extract._harvest_lead(_short.find_all("div")[0]) == "")
+    # 没有 header 结构时不该凭空造电头
+    _nohdr = extract.build_tree('<div class="article__body"><p>正文一段。</p></div>')
+    check("无 header 结构时不产出电头",
+          extract._harvest_lead(_nohdr.find_all("div")[0]) == "")
+
+    # 同一层有多个命中时，必须选「干净」的那个（2026-12-04 修复）
+    # 真实病灶：article__announce 与 article__announce-text 在卫星社 DOM 里是**兄弟**，
+    # 前者裹着图片署名与标题（「© Sputnik / Sergey Bobylev / 跳转媒体库…」），
+    # 文本更长。只按长度比就会把图注当电头，真正的电头反而丢掉（实测 10 条）。
+    SIBLING = """<div class="article__header">
+      <div class="article__announce">
+        <div class="media"><img src="https://x/a.jpg">
+          <span>© Sputnik / Sergey Bobylev / 跳转媒体库</span>
+          <span>俄国防部：乌军一天损失约1100名军人</span></div>
+      </div>
+      <div class="article__announce-text">俄罗斯卫星通讯社莫斯科11月28日电 据俄罗斯国防部发布的战报，乌军过去一昼夜损失约1100名军人。</div>
+      </div>"""
+    _sib = extract.build_tree(SIBLING)
+    check("同层候选优先选干净的电头（不被图注带偏）",
+          extract._harvest_lead(_sib).startswith("俄罗斯卫星通讯社莫斯科11月28日电"),
+          repr(extract._harvest_lead(_sib)[:50]))
+    # 容器里带 <img> 也判为不干净（没有 © 字样的图注同样要排除）
+    CREDIT = """<div class="article__header">
+      <div class="article__announce"><div class="media"><img src="https://x/b.jpg">
+        <span>CC BY-SA 3.0 / tower10 / Mocha Red Sea - panoramio也门</span></div></div>
+      <div class="article__announce-text">俄罗斯卫星通讯社伦敦11月28日电 英国海事贸易行动中心表示，武装人员在也门附近劫持了一艘货船。</div>
+      </div>"""
+    check("带图的 announce 不算干净电头",
+          extract._harvest_lead(extract.build_tree(CREDIT)).startswith(
+              "俄罗斯卫星通讯社伦敦11月28日电"),
+          repr(extract._harvest_lead(extract.build_tree(CREDIT))[:50]))
+
+    # 电头必须排在正文第一段：卫星社正文前还有「俄罗斯在乌克兰的特别军事行动」
+    # 小标题 + 背景段落，leaf 模式按 DOM 顺序会把背景排在电头前面。
+    LEAD_ORDER = """<html><body><div class="article">
+      <div class="article__header"><h1>乌军损失约1100名军人</h1>
+        <div class="article__announce-text">俄罗斯卫星通讯社莫斯科11月28日电 据俄罗斯国防部发布的战报，乌军过去一昼夜损失约1100名军人。</div>
+      </div>
+      <div class="article__body">
+        <div class="article__block"><div class="article__text">俄罗斯总统2月21日签署承认两国的总统令，24日宣布决定对乌克兰采取特别军事行动。</div></div>
+        <div class="article__block"><div class="article__text">战报显示，过去一昼夜内，乌军在多个集团军责任区内损失大量军人。</div></div>
+      </div></div></body></html>"""
+    body_lo, _ = extract.extract_article(LEAD_ORDER, "http://x/lo.html",
+                                         title="乌军损失约1100名军人")
+    check("电头排在正文第一段",
+          body_lo.startswith("俄罗斯卫星通讯社莫斯科11月28日电"), body_lo[:50])
+    check("背景段落仍在（只是排到电头之后）",
+          "2月21日签署" in body_lo, body_lo[:90])
+
+    # ---- div 正文站点：块级模式只收到引言，必须靠 leaf 模式补齐
+    # 真实病灶：卫星社正文是 `<div class="article__text">纯文本</div>`，
+    # 一个 <p> 都没有；只有引言是 <p>。块级模式因此只收到 1 段 108 字，
+    # 而电头补捞又把它抬过 100 字门槛 —— leaf 兜底再不跑，
+    # 后面 6 段正文全丢（实测「北京驶出的客运列车」那篇只剩一句引言）。
+    DIVBODY2 = """<html><body><div class="article">
+      <div class="article__header"><h1>列车抵达</h1>
+        <div class="article__announce"><div class="article__announce-text">俄罗斯卫星通讯社伊尔库茨克11月27日电 据卫星通讯社记者报道，客运列车于11月27日首次抵达伊尔库茨克。</div></div>
+      </div>
+      <div class="article__body">
+        <div class="article__block"><div class="article__quote"><div class="article__quote-text">
+          <p>舍斯塔科夫说：“这是一件具有标志性意义的事件，我们迎来了一列中国制造的新列车。”</p></div></div></div>
+        <div class="article__block"><div class="article__text">据悉，该列车配备了一支能够提供多语种服务的乘务员队伍。</div></div>
+        <div class="article__block"><div class="article__text">列车沿途将停靠集宁南、二连、扎门乌德、赛音山达等站点，方便乘客上下车。</div></div>
+        <div class="article__block"><div class="article__text">据俄铁公司介绍，车票预售期为发车前60天，可在境内车站购买。</div></div>
+      </div></div></body></html>"""
+    body_div2, _ = extract.extract_article(DIVBODY2, "http://x/dv.html", title="列车抵达")
+    check("div 正文站点：leaf 模式补齐全部段落",
+          body_div2.count("\n") >= 4, "%d 段" % (body_div2.count("\n") + 1))
+    check("div 正文站点：电头仍在最前",
+          body_div2.startswith("俄罗斯卫星通讯社伊尔库茨克11月27日电"), body_div2[:40])
+    check("div 正文站点：末段正文没丢", "车票预售期" in body_div2, body_div2[-40:])
+
+    # ---- 反例：整页语言菜单不能盖过正文
+    # CGTN 的语种切换菜单（Albanian Shqip / Arabic العربية / …共 60 行）
+    # 比正文还长，若无条件「取更长」就会把菜单当正文（实测 1236 字 → 2995 字）。
+    _menu_rows = "".join(
+        '<div class="lang"><a href="#">%s %s</a></div>' % (n, n)
+        for n in ("Albanian", "Arabic", "Belarusian", "Bengali", "Bulgarian",
+                  "Cambodian", "Croatian", "Esperanto", "Filipino", "French",
+                  "German", "Greek", "Hebrew", "Hungarian", "Hindi",
+                  "Indonesian", "Italian", "Japanese", "Malay", "Mongolian",
+                  "Myanmar", "Nepali", "Persian", "Polish", "Portuguese",
+                  "Romanian", "Russian", "Serbian", "Sinhalese", "Spanish",
+                  "Swahili", "Turkish", "Ukrainian", "Vietnamese"))
+    MENUPAGE = """<html><body><div class="page">
+      <div class="langs">%s</div>
+      <div class="article"><h1>Storms disrupt travel</h1>
+        <p>Storms across the U.S. are disrupting Thanksgiving holiday travel plans. More than 81 million people are expected to travel this week.</p>
+        <p>Hundreds of flights were canceled or delayed Thursday due to severe weather, and airlines waived change fees.</p>
+      </div></div></body></html>""" % _menu_rows
+    body_mp, _ = extract.extract_article(MENUPAGE, "http://x/mp.html",
+                                         title="Storms disrupt travel")
+    check("语言菜单没有盖过正文",
+          "Albanian" not in body_mp, body_mp[:60])
+    check("语言菜单页正文完整",
+          "81 million" in body_mp and "waived change fees" in body_mp, body_mp[:80])
+
     # ---- feed 全文/摘要判定：只看字数会把摘要当全文
     # 真实病灶：France24 摘要 444 字、IT之家全文 500 字，字数几乎一样。
     # 原判据「≥200 字算全文」把 France24/SOFREP/Al-Monitor 的摘要全判成全文，
@@ -869,6 +1089,23 @@ def unit_tests() -> None:
     check("单段超长文按长度兜底判为全文", feeds.is_full_text("字" * 1600))
     check("count_paras 只数非空行",
           feeds.count_paras("a\n\n\nb\n  \nc") == 3, str(feeds.count_paras("a\n\n\nb\n  \nc")))
+
+    # ---- 省略号截断守卫（2026-12-04 修复）
+    # 真实病灶：开源中国 RSS 的 description 本身就是截断的（实测 50/50 条都以
+    # 「...」收尾），而该源配了 feed_full: true 就永不抓原文 —— 用户永远只看到
+    # 前半句。原文页是 SPA 空壳，但换 Googlebot UA 能拿到 2185 字全文。
+    check("ASCII 三点结尾判为截断", feeds.is_truncated("这是一段被截断的新闻正文..."))
+    check("带空格的省略号也判为截断", feeds.is_truncated("正文到这里就没了 ...  "))
+    check("中文省略号不算截断（正常修辞）",
+          not feeds.is_truncated("事情到底会怎么发展，目前还不得而知……"))
+    check("正文中间的省略号不算截断",
+          not feeds.is_truncated("他说...然后走了。后面还有一大段正文内容。"))
+    check("截断的 6 段 500 字不能判为全文",
+          not feeds.is_full_text(six_para_500 + "..."),
+          "%d 字 %d 段" % (len(six_para_500), feeds.count_paras(six_para_500)))
+    check("截断的单段超长文不能判为全文", not feeds.is_full_text("字" * 1600 + "..."))
+    check("空字符串不判截断", not feeds.is_truncated(""))
+    check("None 不判截断", not feeds.is_truncated(None))
 
     # ---- feed_full 源：feed 内容就是全部，不抓原文
     # 真实病灶：Solidot 原文页只有版权与 ICP 备案（正文只在 feed 里），
@@ -937,69 +1174,6 @@ def unit_tests() -> None:
           not app._body_worth_keeping("很短的残页内容，只有一句话。",
                                       "这段正文交代了事件经过与后续影响，内容完整且更长。"))
 
-    # ---- AI 每日总结：两个解析器是整个功能的地基
-    # 阶段 A 的回复格式很多变：模型会先说「以下是选中的编号：」、
-    # 会用【】或[]包编号、会把「缺：」写在同一行。解析错一位，
-    # 总结里的「点小标题看原文」就全指向别的文章。
-    _pk = summary.parse_picks
-    check("选材解析：纯编号行", _pk("4,14,28\n缺：无", 34)[0] == [4, 14, 28])
-    check("选材解析：中文逗号", _pk("4，14，28", 34)[0] == [4, 14, 28])
-    check("选材解析：前置说明行被跳过",
-          _pk("以下是选中的编号：\n[4]、[14]\n缺：无", 34)[0] == [4, 14])
-    check("选材解析：缺正文单独摘出",
-          _pk("1,2,3\n缺：7,9", 34)[1] == [7, 9],
-          str(_pk("1,2,3\n缺：7,9", 34)))
-    check("选材解析：越界编号丢弃", _pk("1,99,200\n缺：无", 34)[0] == [1],
-          str(_pk("1,99,200\n缺：无", 34)))
-    check("选材解析：重复编号只留一个", _pk("3,3,5\n缺：无", 34)[0] == [3, 5])
-    check("选材解析：无法解析时返回空（调用方据此报错）",
-          _pk("我不知道", 34)[0] == [])
-    check("选材解析：缺正文里混进已选编号时排除",
-          _pk("1,2\n缺：2,8", 34)[1] == [8], str(_pk("1,2\n缺：2,8", 34)))
-
-    # 四节解析：**认不出也要降级返回内容**，不能因为格式跑了就丢整篇
-    _ps = summary.parse_sections
-    _four = ("【今日概览】\n概览一句。\n\n【要闻详述】\n· 甲〔1〕\n发生了什么：x。\n\n"
-             "【其他动态】\n· 一条。\n【值得关注】\n· 明天有会。")
-    _names = [n for n, _ in _ps(_four)]
-    check("四节解析：节名与顺序", _names == list(summary.SECTIONS), str(_names))
-    _no_fmt = _ps("就是一段没有节标题的文字。\n第二段。")
-    check("四节解析：无格式时降级为普通段落",
-          len(_no_fmt) == 1 and _no_fmt[0][0] == "" and len(_no_fmt[0][1]) == 2,
-          str(_no_fmt))
-    _part = _ps("【今日概览】\n只有概览。")
-    check("四节解析：缺节不补空标题",
-          [n for n, _ in _part] == ["今日概览"], str([n for n, _ in _part]))
-    check("四节解析：空内容返回空表", _ps("") == [])
-
-    # 模型偶尔漏出 Markdown：功能机上 # 和 ** 会原样显示成噪声
-    _md = summary.clean_model_text("## 标题\n**重点**内容\n- 列表项\n[链接](http://x)")
-    check("清掉 ## 标题符号", "##" not in _md, repr(_md))
-    check("清掉 ** 加粗符号", "**" not in _md, repr(_md))
-    check("列表符号统一成 ·", "· 列表项" in _md, repr(_md))
-    check("链接只留文字", "[链接]" not in _md and "http" not in _md, repr(_md))
-
-    check("长度校验：过短判失败", summary.check_len("太短") != "")
-    check("长度校验：够长通过",
-          summary.check_len("正" * summary.MIN_OK_CHARS) == "",
-          str(summary.MIN_OK_CHARS))
-
-    # 预生成白名单：默认只做 国际/数码/军事/全部要闻（147k→55k token/天）。
-    # 三个降级分支必须逐个测 —— 解析错一处，要么照旧白烧 token，
-    # 要么把没配名单的老配置变成「一个领域都不生成」。
-    _wl = summary.whitelist
-    check("白名单：缺键时返回 None（老配置照旧全做）", _wl({}) is None, str(_wl({})))
-    check("白名单：空名单也返回 None（不是「什么都不做」）",
-          _wl({"summary": {"cats": []}}) is None, str(_wl({"summary": {"cats": []}})))
-    check("白名单：不是列表时返回 None",
-          _wl({"summary": {"cats": "军事"}}) is None, str(_wl({"summary": {"cats": "军事"}})))
-    check("白名单：正常解析并去空白",
-          _wl({"summary": {"cats": [" 军事 ", "all"]}}) == ["军事", "all"],
-          str(_wl({"summary": {"cats": [" 军事 ", "all"]}})))
-    check("白名单：重复项只留一个",
-          _wl({"summary": {"cats": ["军事", "军事"]}}) == ["军事"],
-          str(_wl({"summary": {"cats": ["军事", "军事"]}})))
-
     # 单实例锁：判据是**数据目录**，不是端口。
     # 换个 --port 就能再起一个实例、两个进程指着同一个 news.db —— 这才是
     # 「服务莫名其妙数据错乱」的来源，而端口探测完全看不见这种情况。
@@ -1037,43 +1211,12 @@ def unit_tests() -> None:
     except OSError:
         pass
 
-    # 分页：一条要闻是「小标题 + 三行」，**不能被拆到两页**
-    # 拆开的后果在功能机上很具体：翻过去看到三段没有标题的残文。
-    _secs = [("要闻详述", [])]
-    _paras = []
-    for i in range(1, 9):
-        _paras.append("· 要闻%d〔%d〕" % (i, i))
-        _paras.append("发生了什么：" + "甲" * 60)
-        _paras.append("关键细节：" + "乙" * 60)
-        _paras.append("影响与后续：" + "丙" * 40)
-    _secs = [("要闻详述", _paras)]
-    _pages = render.summary_pages(_secs, {})
-    check("分页：产生多页", len(_pages) >= 2, str(len(_pages)))
-    _flat = [b for p in _pages for b in p]
-    check("分页：不丢块", len(_flat) == 1 + 8, str(len(_flat)))
-    # 每页里「news 块」必须是完整的 4 行
-    _bad = [b for p in _pages for b in p
-            if b[0] == "news" and len(b[1]["lines"]) != 3]
-    check("分页：要闻块三行不被拆开", not _bad, str(_bad[:2]))
-    # 节标题不留在页尾：页尾是 sec 的话，翻过去第一眼是空标题
-    _tail_sec = [i for i, p in enumerate(_pages[:-1]) if p and p[-1][0] == "sec"]
-    check("分页：节标题不留页尾", not _tail_sec, str(_tail_sec))
-
-    # 〔编号〕→ 原文链接；找不到编号时退化成纯文字（不能变成死链）
-    _html = render._render_block(
-        ("news", {"title": "标题甲〔2〕", "lines": ["发生了什么：x。"]}),
-        "uid1", {2: "abcdef123456"})
-    check("编号换成站内链接", '/a/abcdef123456' in _html, _html[:200])
-    check("编号本身不显示", "〔2〕" not in _html, _html[:200])
-    _html2 = render._render_block(
-        ("news", {"title": "标题乙〔9〕", "lines": ["发生了什么：y。"]}), "uid1", {})
-    check("编号无对应文章时不生成链接", "/a/" not in _html2, _html2[:200])
-    check("编号无对应文章时不留〔9〕", "〔9〕" not in _html2, _html2[:200])
-
-    # 导航：问AI 下线，总结上位
+    # 导航：问AI 与「总结」都已下线，只剩首页/收藏/源管理/设置
     _bar = render._nav_bar("uid1", {"font": "m", "theme": "day"})
-    check("导航栏有「总结」", "总结" in _bar, _bar)
+    check("导航栏不再有「总结」", "总结" not in _bar, _bar)
     check("导航栏不再有「问AI」", "问AI" not in _bar, _bar)
+    check("导航栏保留四个入口",
+          all(x in _bar for x in ("首页", "收藏", "源管理", "设置")), _bar)
 
     # ---- 按源强制判据（feed_body）：段数判据再好也有整源失手的时候
     # 真实病灶：SOFREP 的 feed 是 425 字 6 段（看着像全文），原文 6000 字；
@@ -1157,29 +1300,6 @@ def unit_tests() -> None:
         check("每个 feed_body 取值合法",
               all(s.get("feed_body") in (None, "", "summary", "full")
                   for s in _cfg.get("sources") or []))
-
-    # ---- token 用量记录：这是回答「生成一次花多少」的唯一依据
-    tmp_tk = Path(tempfile.mkdtemp(prefix="nn-tk-"))
-    st_tk = Store(tmp_tk / "t.db")
-    st_tk.upsert_source({"id": "tk", "name": "用量测试", "url": "http://x/tk"})
-    check("新库 token 用量为 0", st_tk.token_usage()["count"] == 0)
-    st_tk.save_summary("2026-11-01", "军事", "正文" * 300, 30, 8, "m", 1, "",
-                       tokens={"in_tokens": 7000, "out_tokens": 1800,
-                               "cache_tokens": 4000})
-    st_tk.save_summary("2026-11-02", "财经", "正文" * 300, 150, 10, "m", 1, "",
-                       tokens={"in_tokens": 18000, "out_tokens": 1900,
-                               "cache_tokens": 9000})
-    u = st_tk.token_usage()
-    check("token 用量按份累加", u["count"] == 2 and u["in"] == 25000, str(u))
-    check("token 输出与缓存分别统计",
-          u["out"] == 3700 and u["cache"] == 13000, str(u))
-    # 失败记录（state=2）不该计入用量：它多半只调了一次或一次没调
-    st_tk.save_summary("2026-11-03", "社会", "", 20, 0, "m", 2, "接口超时")
-    check("失败记录不计入用量", st_tk.token_usage()["count"] == 2,
-          str(st_tk.token_usage()))
-    _row = st_tk.get_summary("2026-11-01", "军事")
-    check("get_summary 能取回 token 列",
-          _row["in_tokens"] == 7000 and _row["out_tokens"] == 1800, str(dict(_row)))
 
     # ---- 空正文条目必须隐藏：点开空白页比不显示更糟
     # 真实案例：中新网「新闻早报/夜读」是 /iframe/ 页，提取不到任何文字。
@@ -2662,266 +2782,6 @@ def e2e_tests(app_url: str, mock_url: str, data_dir: Path) -> None:
     db = data_dir / "news.db"
     check("数据库已生成", db.is_file())
 
-    # ---- AI 每日总结（假模型接口，全程零外部调用）
-    #
-    # 这里必须往临时库里塞「昨天」的条目：mock feed 的条目都是今天的，
-    # 而每日总结的口径是**昨日完整一天**（今天才半天，总结必然是残的）。
-    # 直接用 insert_article 造，比改 feed 省事，也不会牵动首页条数等既有断言。
-    uid_sm = next((ck.value for ck in c.cj if ck.name == "nwsid"), "")
-    db_path = data_dir / "news.db"
-    st_sm = Store(db_path)
-    _y = time.localtime(time.time() - 86400)
-    ystart = int(time.mktime((_y.tm_year, _y.tm_mon, _y.tm_mday, 12, 0, 0, 0, 0, -1)))
-    yday = time.strftime("%Y-%m-%d", _y)
-    sm_ids = []
-    for i in range(1, 9):
-        aid_sm = "sm%010d" % i
-        sm_ids.append(aid_sm)
-        st_sm.insert_article({
-            "id": aid_sm, "source_id": "mock-main",
-            "url": "http://mock/sm-%d" % i,
-            "title": "昨日测试新闻%d" % i,
-            "published_at": ystart - i * 600, "fp": "smfp%d" % i,
-            "summary": "这是昨日第%d条新闻的摘要，交代了事情经过与相关方。" % i,
-            "body": ("昨日第%d条新闻的正文第一段，讲发生了什么。\n"
-                     "正文第二段讲关键细节，含具体数字与当事方。\n"
-                     "正文第三段讲影响与后续。" % i),
-            "body_state": 2, "cat": "军事"})
-
-    def wait_summary(cat: str, tries: int = 15, gap: float = 0.5):
-        """点开未生成的领域会立刻返回「生成中」页（3 秒 meta refresh），
-        真正的生成在服务端队列里跑。测试里直接轮询，不靠客户端刷新。"""
-        last = ("", "")
-        for _ in range(tries):
-            last = c.get("/summary?c=" + urllib.parse.quote(cat))
-            body = last[1]
-            if "【今日概览】" in body or "暂时没有总结" in body:
-                return last
-            time.sleep(gap)
-        return last
-
-    ASK_MODE["calls"] = 0
-    code, sm_home = c.get("/summary")
-    check("总结领域页 200", code == 200, str(code))
-    check("导航栏有「总结」入口", "总结" in sm_home, sm_home[:200])
-    check("领域页列出「全部要闻」", "全部要闻" in sm_home, sm_home[:400])
-    check("领域页列出军事领域", "军事" in sm_home, sm_home[:600])
-    check("领域页显示昨日日期", yday in sm_home, sm_home[:400])
-    check("领域页无 &amp;", "&amp;" not in sm_home)
-    check("领域页首屏不含问AI", "问AI" not in sm_home)
-    check("未生成时标「未生成」", "未生成" in sm_home, sm_home[:400])
-
-    # 点进军事：**立刻返回「生成中」页**，而不是让请求挂 12 秒。
-    # 这是功能机上的关键取舍：Opera 转码器约 25 秒硬超时，同步等就是白屏。
-    t0 = time.time()
-    code, wait_page = c.get("/summary?c=" + urllib.parse.quote("军事"))
-    dt = time.time() - t0
-    check("未生成时立刻返回（不阻塞）", code == 200 and dt < 3.0, "%.2fs" % dt)
-    check("生成中页带 3 秒自动刷新",
-          'http-equiv="refresh"' in wait_page and 'content="3"' in wait_page,
-          wait_page[:300])
-    check("生成中页说明大概耗时", "10~20 秒" in wait_page, wait_page[:400])
-    check("生成中页不是死路（可换领域）", "换个领域" in wait_page, wait_page[:400])
-
-    code, sm_page = wait_summary("军事")
-    check("等待后拿到正文页", code == 200, str(code))
-    _errp = re.search(r"<p>([^<]*)</p>", sm_page)
-    check("生成后出现【今日概览】", "【今日概览】" in sm_page,
-          (_errp.group(1) if _errp else sm_page[:300]))
-    check("生成后出现【要闻详述】", "【要闻详述】" in sm_page, sm_page[:600])
-    check("三行结构带灰标签", "发生了什么：" in sm_page and "关键细节：" in sm_page,
-          sm_page[:800])
-    check("正文页显示条数与字数", "条新闻 → " in sm_page, sm_page[:400])
-    check("正文页分页标记", "1/" in sm_page, sm_page[:400])
-    check("正文页无 &amp;", "&amp;" not in sm_page)
-    check("正文页体积在预算内",
-          len(sm_page.encode("utf-8")) < 15 * 1024, "%d B" % len(sm_page.encode("utf-8")))
-    check("生成共用两次调用（选材+撰写）", ASK_MODE["calls"] == 2, str(ASK_MODE["calls"]))
-
-    # 〔编号〕必须变成原文链接：否则「点小标题看原文」就是空头承诺
-    links = re.findall(r'href="/a/([a-z0-9]{12})\?', sm_page)
-    check("小标题编号换成原文链接", len(links) >= 1, str(links))
-    check("链接指向当天的真实文章", all(x in sm_ids for x in links), str(links))
-
-    # 缓存命中：再打开一次，一次模型都不该调
-    ASK_MODE["calls"] = 0
-    code, sm_again = c.get("/summary?c=" + urllib.parse.quote("军事"))
-    check("二次打开命中缓存", code == 200 and "【今日概览】" in sm_again, str(code))
-    check("缓存命中不调模型", ASK_MODE["calls"] == 0, str(ASK_MODE["calls"]))
-
-    # 领域页的状态要跟着变成「已生成」
-    code, sm_home2 = c.get("/summary")
-    check("领域页标「已生成」", "已生成" in sm_home2, sm_home2[:500])
-
-    # 「全部要闻」：跨领域选材，同样能生成
-    ASK_MODE["calls"] = 0
-    code, _w = c.get("/summary?c=all")
-    check("全部要闻首次点开也是生成中页", "生成中" in _w or "【要闻详述】" in _w,
-          _w[:200])
-    code, sm_all = wait_summary("all")
-    _ea = re.search(r"<p>([^<]*)</p>", sm_all)
-    check("全部要闻可生成", code == 200 and "【要闻详述】" in sm_all,
-          (_ea.group(1) if _ea else str(code)))
-    check("全部要闻标题正确", "全部要闻" in sm_all, sm_all[:300])
-
-    # 重新生成：POST + PRG，点一次只跑一次模型
-    ASK_MODE["calls"] = 0
-    code, loc = c.post("/summary", {"c": "军事", "day": yday, "regen": "1"})
-    check("重新生成返回 302", code in (301, 302), str(code))
-    check("重新生成后跳回正文", loc.startswith("/summary"), loc)
-    _, _regen = wait_summary("军事")
-    check("重新生成真的重跑了两阶段", ASK_MODE["calls"] == 2, str(ASK_MODE["calls"]))
-    check("重新生成后内容仍在", "【要闻详述】" in _regen, _regen[:300])
-
-    # 限次：默认每领域每天 2 次，第 3 次必须被挡下（不再打模型）
-    c.post("/summary", {"c": "军事", "day": yday, "regen": "1"})
-    ASK_MODE["calls"] = 0
-    code, loc3 = c.post("/summary", {"c": "军事", "day": yday, "regen": "1"})
-    check("重新生成超限时不调模型", ASK_MODE["calls"] == 0, str(ASK_MODE["calls"]))
-    check("超限给出可读提示", "m=" in loc3, loc3)
-
-    # 条数不足的领域：不该硬凑成一篇
-    code, few = c.get("/summary?c=" + urllib.parse.quote("体育"))
-    check("条数不足时说明原因", "条新闻" in few or "不够成篇" in few or "暂时没有" in few,
-          few[:400])
-
-    # 模型报错时要给出可读原因，且不能把空内容缓存成「已生成」。
-    # **必须给这个领域塞够 5 条数据**：条数不足会在调模型之前就退回，
-    # 那样测到的是「不够成篇」而不是 503 的提示。
-    for i, (cat_x, pfx) in enumerate((("文化", "wh"), ("社会", "so")), 1):
-        for k in range(1, 7):
-            st_sm.insert_article({
-                "id": "%s%010d" % (pfx, k), "source_id": "mock-main",
-                "url": "http://mock/%s-%d" % (pfx, k),
-                "title": "%s昨日新闻%d" % (cat_x, k),
-                "published_at": ystart - (k + 20) * 600, "fp": "%sfp%d" % (pfx, k),
-                "summary": "摘要", "body": "正文内容。" * 60,
-                "body_state": 2, "cat": cat_x})
-
-    # ---- 预生成白名单：列表页只摆常看的几项，其余收进「其他领域」
-    #
-    # 测试配置里 cats=["军事","all"]。此刻 文化/社会 各有 6 条（上一段刚造），
-    # 再补一个「健康」6 条 —— 三个领域都是「有内容但不在名单」，
-    # 正好验证「首屏隐藏 + 入口计数 + more=1 展开 + 点开仍能生成」四步。
-    for k in range(1, 7):
-        st_sm.insert_article({
-            "id": "hl%010d" % k, "source_id": "mock-main",
-            "url": "http://mock/hl-%d" % k,
-            "title": "健康昨日新闻%d" % k,
-            "published_at": ystart - (k + 30) * 600, "fp": "hlfp%d" % k,
-            "summary": "摘要", "body": "正文内容。" * 60,
-            "body_state": 2, "cat": "健康"})
-
-    # 后台预生成只排名单内的领域 —— 这是省下那 62% token 的**唯一落点**。
-    # 用假 worker 记录 request 调用：不碰真线程、不碰模型、不留副作用。
-    class _FakeWorker:
-        def __init__(self):
-            self.calls = []
-
-        def queue_len(self):
-            return 0
-
-        def request(self, d, cat):
-            self.calls.append(cat)
-            return True
-
-        def pending(self, d, cat):
-            return False
-
-    _old_worker = app._WORKER
-    _fw = _FakeWorker()
-    try:
-        app._WORKER = _fw
-        app.run_summary_prefetch(
-            st_sm, {"summary": {"enabled": True, "prefetch": True, "api_key": "k",
-                                "cats": ["社会"], "batch": 9}})
-    finally:
-        app._WORKER = _old_worker
-    check("预生成：只排名单内的领域", list(_fw.calls) == ["社会"], str(_fw.calls))
-
-    _fw2 = _FakeWorker()
-    try:
-        app._WORKER = _fw2
-        app.run_summary_prefetch(
-            st_sm, {"summary": {"enabled": True, "prefetch": True, "api_key": "k",
-                                "cats": [], "batch": 20}})
-    finally:
-        app._WORKER = _old_worker
-    check("预生成：名单为空时退回全做（老配置不受影响）",
-          {"文化", "社会", "健康"} <= set(_fw2.calls), str(_fw2.calls))
-
-    # 白名单按中文领域名硬匹配，而领域名来自 sources 的 category。
-    # 名字对不上时后台会**安静地**一个都不排，第二天早上所有领域都显示「未生成」，
-    # 日志里什么都没有 —— 这是最难查的一种故障，所以要求它自己说出来。
-    _fw3 = _FakeWorker()
-    _err_buf = io.StringIO()
-    _old_err = sys.stderr
-    try:
-        app._WORKER = _fw3
-        sys.stderr = _err_buf
-        st3 = app.run_summary_prefetch(
-            st_sm, {"summary": {"enabled": True, "prefetch": True, "api_key": "k",
-                                "cats": ["数字产品"], "batch": 9}})
-    finally:
-        app._WORKER = _old_worker
-        sys.stderr = _old_err
-    check("预生成：名单与当日零交集时标记 no-match",
-          st3.get("skipped") == "no-match", str(st3))
-    check("预生成：零交集不排任何任务", _fw3.calls == [], str(_fw3.calls))
-    check("预生成：零交集留下可查日志（含双方名字）",
-          "零交集" in _err_buf.getvalue() and "数字产品" in _err_buf.getvalue(),
-          _err_buf.getvalue()[:200])
-
-    # 反过来：名单里有一个名字对得上、只是另一个写错了，属于配置手滑，
-    # 不能整轮罢工 —— 对得上的那些照常预生成。
-    _fw4 = _FakeWorker()
-    try:
-        app._WORKER = _fw4
-        st4 = app.run_summary_prefetch(
-            st_sm, {"summary": {"enabled": True, "prefetch": True, "api_key": "k",
-                                "cats": ["社会", "不存在的领域"], "batch": 9}})
-    finally:
-        app._WORKER = _old_worker
-    check("预生成：名单部分命中时不报 no-match",
-          st4.get("skipped") != "no-match", str(st4))
-    check("预生成：部分命中时仍排命中的那个",
-          list(_fw4.calls) == ["社会"], str(_fw4.calls))
-
-    code, wl_home = c.get("/summary")
-    check("白名单：列表页仍 200", code == 200, str(code))
-    check("白名单：名单内领域照常列出", "军事" in wl_home, wl_home[:600])
-    check("白名单：名单外领域不摆在首屏", "健康" not in wl_home, wl_home[:900])
-    check("白名单：给出「其他领域」入口", "其他领域（3 个" in wl_home, wl_home[:900])
-    check("白名单：入口标注未预生成", "未预生成" in wl_home, wl_home[:900])
-    check("白名单：首屏比全量短", len(wl_home.encode("utf-8")) < 3000,
-          "%d B" % len(wl_home.encode("utf-8")))
-
-    code, wl_more = c.get("/summary?more=1")
-    check("白名单：more=1 展开全部领域", code == 200 and "健康" in wl_more, wl_more[:900])
-    check("白名单：more=1 标注全部领域", "全部领域" in wl_more, wl_more[:400])
-    check("白名单：more=1 能收回首屏", "只看常用领域" in wl_more, wl_more[:900])
-
-    # 减掉的是「预生成」这笔固定开销，**不是能力**：名单外点开照样现做
-    code, _ = c.get("/summary?c=" + urllib.parse.quote("健康"))
-    code, wl_x = wait_summary("健康")
-    check("白名单：名单外领域点开也能生成",
-          code == 200 and "【要闻详述】" in wl_x, wl_x[:300])
-
-    ASK_MODE["error"] = 503
-    code, _ = c.get("/summary?c=" + urllib.parse.quote("文化"))
-    code, errp = wait_summary("文化")
-    ASK_MODE.clear()
-    _e5 = re.search(r"<p>([^<]*)</p>", errp)
-    check("接口 503 给出可读原因", code == 200 and "503" in errp,
-          (_e5.group(1) if _e5 else errp[:300]))
-
-    # 超时同样是可读提示，不能吐堆栈
-    ASK_MODE["sleep"] = 3.0
-    code, _ = c.get("/summary?c=" + urllib.parse.quote("社会"))
-    code, top = wait_summary("社会", tries=24, gap=0.5)
-    ASK_MODE.clear()
-    check("超时不吐堆栈", "<html" in top.lower() and "Traceback" not in top, top[:200])
-
     # 文章页不再有「问这条」：功能已下线，留着就是死链接
     code, home2 = c.get("/")
     aid = re.search(r'/a/([a-f0-9]{12})\?', home2).group(1)
@@ -3089,25 +2949,15 @@ def main() -> int:
             "page_size": 5,
             "img_allow_hosts": ["127.0.0.1"],
             "img_allow_private": True,        # 仅自测：上游在 127.0.0.1
-            # 每日总结一律指向假接口：超时 / 错误码 / 格式降级这些分支，
-            # 用真实 API 根本没法稳定构造，还会真花钱。
-            # 两个阶段的超时都压到 2 秒：mock 的「睡 3 秒」用例要能真的超时。
-            "summary": {"enabled": True, "api_key": "test-key",
-                        "api_url": mock_url + "/v1/messages",
-                        "model": "mock-model",
-                        "pick_tokens": 100, "pick_timeout": 2, "pick_temp": 0.2,
-                        "write_tokens": 600, "write_timeout": 2, "write_temp": 0.3,
-                        "prefetch": False, "batch": 1, "regen_per_day": 2,
-                        # 白名单显式写成两项，不依赖 DEFAULT_CONFIG 的默认值 ——
-                        # 否则默认值一改，下面「名单外领域被藏起来」的用例就静默失效。
-                        "cats": ["军事", "all"]},
-            # 后台的每日总结预生成也必须关掉：它每 30 秒会自己去生成「昨日」的
-            # 某个领域，和用例抢同一个 mock 接口、还会把 state=2 的失败记录写进库，
-            # 导致后面的用例直接读到缓存里的失败原因（表现为「明明有数据却说 0 条」）。
-            # 总结本身有独立用例，全部显式调用，不依赖后台线程。
+            # 大模型凭据段（翻译 / AI 分类共用）指向假接口：
+            # 超时 / 错误码 / 格式降级这些分支，用真实 API 根本没法稳定构造，还会真花钱。
+            "model": {"api_key": "test-key",
+                      "api_url": mock_url + "/v1/messages",
+                      "model": "mock-model",
+                      "max_tokens": 600, "timeout": 2},
             #
             # 后台的 AI 补分类必须关掉：它每 30 秒会打一次同一个 mock 模型接口，
-            # 会和问答用例抢响应、把 ASK_MODE 的状态搅乱（表现为「答案上屏」随机失败）。
+            # 会和翻译用例抢响应、把 ASK_MODE 的状态搅乱（表现为「译文上屏」随机失败）。
             # AI 分类本身有独立用例，直接调 run_ai_classify，不依赖后台线程。
             "ai_classify": {"enabled": False},
             # 后台预抓同样要关：它会去抓 mock 的 /art1.html（404），

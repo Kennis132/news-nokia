@@ -438,7 +438,8 @@ def call_model(cfg: dict, system: str, user: str,
     LAST_USAGE）。字段：input_tokens / output_tokens / cache_read / cache_write。
     这是**唯一准确**的成本口径 —— 按字符数估算，中文与英文能差 2 倍以上。
     """
-    acfg = cfg.get("summary") or {}
+    # 凭据段名历史：ask → summary → model。见 app.load_config 的迁移逻辑。
+    acfg = cfg.get("model") or {}
     key = (acfg.get("api_key") or cfg.get("api_key") or "").strip()
     if not key:
         return None, "未配置 API Key，请先在电脑端填好再使用。"

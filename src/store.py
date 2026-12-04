@@ -131,34 +131,6 @@ CREATE TABLE IF NOT EXISTS ai_log (
   n   INTEGER NOT NULL DEFAULT 0
 );
 
--- AI 每日总结。**按 (日期, 领域) 唯一**，全站共用一份：
--- 同一领域同一天的内容对所有人是一样的，按用户各存一份既浪费调用也浪费库。
--- body 存模型输出的**原始全文**，分页在渲染时做（700 字/页）——
--- 提前切页会把「重新生成」变成改数据，而且页数会随字号设置变化。
-CREATE TABLE IF NOT EXISTS summaries (
-  day       TEXT NOT NULL,          -- YYYY-MM-DD，本地时区
-  cat       TEXT NOT NULL,          -- 领域名；all 表示「全部要闻」
-  body      TEXT NOT NULL DEFAULT '',
-  n_items   INTEGER NOT NULL DEFAULT 0,   -- 当日该领域新闻条数（分页头显示）
-  n_picked  INTEGER NOT NULL DEFAULT 0,   -- 实际写入要闻的条数
-  model     TEXT NOT NULL DEFAULT '',
-  ts        INTEGER NOT NULL,
-  -- 1=可展示 2=生成失败（当天不再重试，避免反复打模型）
-  state     INTEGER NOT NULL DEFAULT 1,
-  err       TEXT NOT NULL DEFAULT '',
-  -- 被选中的原文（JSON：[{n,id,title,src}]）。渲染时把正文里的〔编号〕
-  -- 换成 /a/<id> 链接，点小标题就能跳原文 —— 这一点必须在生成时记下来，
-  -- 事后再想反推「第 3 条是哪篇」是不可能的。
-  items     TEXT NOT NULL DEFAULT '[]',
-  -- 本次生成实际烧掉的 token（接口 usage 原值，含缓存命中部分）。
-  -- 存下来是为了能回答「这个月花了多少」，而不是靠估算 ——
-  -- 按字符数估中文偏差不大，但英文源、JSON 结构和价目表一叠加就失真。
-  in_tokens  INTEGER NOT NULL DEFAULT 0,
-  out_tokens INTEGER NOT NULL DEFAULT 0,
-  cache_tokens INTEGER NOT NULL DEFAULT 0,
-  PRIMARY KEY (day, cat)
-);
-
 CREATE TABLE IF NOT EXISTS images (
   name TEXT PRIMARY KEY,          -- <sha1前12><扩展名>，同时也是磁盘文件名
   url  TEXT NOT NULL,             -- 原图地址，首次取图时才下载
@@ -260,11 +232,7 @@ class Store:
                     "ALTER TABLE chats ADD COLUMN q TEXT DEFAULT ''",
                     "ALTER TABLE sources ADD COLUMN home INTEGER NOT NULL DEFAULT 1",
                     "ALTER TABLE sources ADD COLUMN limit_items INTEGER NOT NULL DEFAULT 60",
-                    "ALTER TABLE sources ADD COLUMN feed_full INTEGER NOT NULL DEFAULT 0",
-                    "ALTER TABLE summaries ADD COLUMN items TEXT NOT NULL DEFAULT '[]'",
-                    "ALTER TABLE summaries ADD COLUMN in_tokens INTEGER NOT NULL DEFAULT 0",
-                    "ALTER TABLE summaries ADD COLUMN out_tokens INTEGER NOT NULL DEFAULT 0",
-                    "ALTER TABLE summaries ADD COLUMN cache_tokens INTEGER NOT NULL DEFAULT 0",):
+                    "ALTER TABLE sources ADD COLUMN feed_full INTEGER NOT NULL DEFAULT 0"):
             try:
                 self.conn.execute(ddl)
             except sqlite3.OperationalError:
@@ -1365,88 +1333,6 @@ class Store:
         # 只留最近 30 天，够配额判断，也不会无限长
         self.conn.execute("DELETE FROM ask_log WHERE ts<?", (int(time.time()) - 30 * 86400,))
         self.conn.commit()
-
-    # ---- AI 每日总结（全站共用一份，按 日期+领域 唯一）
-
-    @_synchronized
-    def get_summary(self, day: str, cat: str):
-        """取一份总结。没有就返回 None；state=2（失败）也算「有」，调用方据 state 决定。"""
-        return self.conn.execute(
-            "SELECT day,cat,body,n_items,n_picked,model,ts,state,err,items,"
-            "in_tokens,out_tokens,cache_tokens FROM summaries"
-            " WHERE day=? AND cat=?", (day, cat)).fetchone()
-
-    @_synchronized
-    def save_summary(self, day: str, cat: str, body: str, n_items: int,
-                     n_picked: int = 0, model: str = "", state: int = 1,
-                     err: str = "", items: list | None = None,
-                     tokens: dict | None = None) -> None:
-        t = tokens or {}
-        self.conn.execute(
-            """INSERT INTO summaries
-                 (day,cat,body,n_items,n_picked,model,ts,state,err,items,
-                  in_tokens,out_tokens,cache_tokens)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
-               ON CONFLICT(day,cat) DO UPDATE SET
-                 body=excluded.body, n_items=excluded.n_items,
-                 n_picked=excluded.n_picked, model=excluded.model,
-                 ts=excluded.ts, state=excluded.state, err=excluded.err,
-                 items=excluded.items,
-                 in_tokens=excluded.in_tokens, out_tokens=excluded.out_tokens,
-                 cache_tokens=excluded.cache_tokens""",
-            (day, cat, body, int(n_items), int(n_picked), model,
-             int(time.time()), int(state), err[:300],
-             json.dumps(items or [], ensure_ascii=False),
-             int(t.get("in_tokens") or 0), int(t.get("out_tokens") or 0),
-             int(t.get("cache_tokens") or 0)))
-        self.conn.commit()
-
-    @_synchronized
-    def token_usage(self, since_day: str = "") -> dict:
-        """累计 token 用量。用来看「最近花了多少」，不参与业务。"""
-        sql = ("SELECT COUNT(*) n, COALESCE(SUM(in_tokens),0) i,"
-               " COALESCE(SUM(out_tokens),0) o, COALESCE(SUM(cache_tokens),0) c"
-               " FROM summaries WHERE state=1")
-        args: list = []
-        if since_day:
-            sql += " AND day>=?"
-            args.append(since_day)
-        r = self.conn.execute(sql, args).fetchone()
-        return {"count": int(r["n"]), "in": int(r["i"]),
-                "out": int(r["o"]), "cache": int(r["c"])}
-
-    @_synchronized
-    def summary_days(self, limit: int = 30) -> list[str]:
-        """有总结的日期，从新到旧。用于「换个日期看」。"""
-        return [r[0] for r in self.conn.execute(
-            "SELECT DISTINCT day FROM summaries WHERE state=1"
-            " ORDER BY day DESC LIMIT ?", (limit,))]
-
-    @_synchronized
-    def day_cat_counts(self, start: int, end: int) -> dict[str, int]:
-        """区间内各领域条数（含「all」= 全部）。领域页与预生成共用这一份口径。
-
-        名字不能叫 cat_counts —— 已有同名方法是「频道栏用的、只给 since 下界」，
-        两者语义不同（这个要上界、还要 all 合计），覆盖会静默改掉频道栏的行为。
-        """
-        out: dict[str, int] = {}
-        total = 0
-        for r in self.conn.execute(
-                "SELECT cat, COUNT(*) n FROM articles"
-                " WHERE shadow=0 AND published_at>=? AND published_at<?"
-                " GROUP BY cat", (start, end)):
-            out[r["cat"] or "综合"] = int(r["n"])
-            total += int(r["n"])
-        out["all"] = total
-        return out
-
-    @_synchronized
-    def prune_summaries(self, keep_days: int = 60) -> int:
-        """总结比文章留得久：一周内的新闻没人读，但一个月前的总结还能当资料翻。"""
-        cutoff = time.strftime("%Y-%m-%d", time.localtime(time.time() - keep_days * 86400))
-        cur = self.conn.execute("DELETE FROM summaries WHERE day<?", (cutoff,))
-        self.conn.commit()
-        return cur.rowcount
 
     # ------------------------------------------------------------ 已读 / 收藏 / 偏好
 

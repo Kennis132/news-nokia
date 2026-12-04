@@ -50,7 +50,78 @@ BAD_BLOCK = re.compile(
     # 界面新闻的「AI 快讯」栏目：li.top3-article-item（标题 + 相对时间）。
     # 这一整块是别的文章的标题，与本文无关。`top3-` 前缀非常特异，
     # 只属于这个栏目，不会误伤正文。
-    r"top3-keywords|top3-article|top3-company", re.I)
+    r"top3-keywords|top3-article|top3-company|"
+    # 卫星社的「相关阅读」卡片：article__article / -desc / -info 三块连在一起，
+    # 是别的文章的标题 + 配图 + 时间。实测一篇讲伊朗的稿子，正文里因此多出
+    # 「伊朗伊斯兰革命卫队：一艘油轮…」这条标题、它的时间，以及那张**别的文章的配图**。
+    r"article__article", re.I)
+
+# 「导语/电头」容器。
+#
+# 卫星通讯社把**电头 + 导语**放在 `<div class="article__announce-text">` 里，
+# 而它的父级 `<div class="article__header">` 在 BAD_BLOCK 里（用来剪掉标题/日期/作者）。
+# 结果整棵子树被剪，正文直接从第二段开始 —— 用户看不到导语，也就是这条新闻
+# 最核心的那一句。实测 56/109 条卫星社文章都丢了电头。
+#
+# 修法不是把 article__header 从黑名单里去掉（那会把标题、日期、作者一起放进来），
+# 而是**在剪掉之前先把里面的 lead 段落捞出来**。见 `_harvest_lead`。
+LEAD_CLASS = re.compile(
+    r"announce|standfirst|lead[-_]?text|lead[-_]?para|lead[-_]?in|"
+    r"(?:article|post|entry|news|story)[-_]?(?:lead|intro|subtitle|abstract|digest)",
+    re.I)
+
+
+def _harvest_lead(node: Node) -> str:
+    """从一棵即将被剪掉的子树里捞出导语段落。
+
+    取**层级最深**的命中节点：卫星社的 `article__announce` 里还裹着图片与署名，
+    而 `article__announce-text` 才是干净的电头。
+
+    同一层有多个命中时，**优先「干净」的那个**，再比长度。
+    实测 `article__announce` 与 `article__announce-text` 常是**兄弟**（同层），
+    而 announce 的文本里混着图注与标题：
+    「© Sputnik / Sergey Bobylev / 跳转媒体库俄国防部：乌军一天在…」
+    —— 它比干净的电头更长，只按长度比就会把图注当电头塞进正文最前面，
+    真正的电头反而丢了（实测 10 条卫星社文章踩这个坑）。
+    """
+    best, best_key = "", (-1, -1, -1)
+    stack: list[tuple[Node, int]] = [(node, 0)]
+    while stack:
+        cur, depth = stack.pop()
+        for ch in cur.children:
+            if not isinstance(ch, Node) or ch.tag in SKIP_TAGS:
+                continue
+            name = ch.cls_id()
+            if name.strip() and LEAD_CLASS.search(name):
+                txt = re.sub(r"\s+", " ", ch.text()).strip()
+                if 20 <= len(txt) <= 400:
+                    clean = _lead_is_clean(ch, txt)
+                    key = (depth, clean, len(txt))
+                    if key >= best_key:
+                        best, best_key = txt, key
+            stack.append((ch, depth + 1))
+    return best
+
+
+# 图片署名里常见的字样。卫星社的图注是「© Sputnik / Sergey Bobylev / 跳转媒体库…」
+# 或「CC BY-SA 3.0 / tower10 / Mocha Red Sea - panoramio」—— 都不是正文。
+CREDIT_HINT = re.compile(r"©|跳转媒体库|CC[ -]BY|/ *panoramio|photo by|Getty|Reuters",
+                         re.I)
+
+
+def _lead_is_clean(node: Node, txt: str) -> int:
+    """候选导语是否「干净」：1=干净，0=掺了图片署名。
+
+    为什么不能只比长度：`article__announce` 与 `article__announce-text`
+    在卫星社的 DOM 里是**兄弟**（同层），前者把图片署名和标题一起裹进来，
+    文本更长，只按长度比就会把图注当电头塞到正文最前面，真正的电头反而丢掉。
+    两个信号：正文里出现图片署名样式，或者这个容器里带 <img>。
+    """
+    if CREDIT_HINT.search(txt):
+        return 0
+    if node.find_all("img"):
+        return 0
+    return 1
 
 # 以相对时间结尾的短段落 = 推荐位条目（「英伟达盘前短线下跌 3小时前」）。
 # 正文段落不会以「3小时前」这种孤立时间词收尾。
@@ -59,8 +130,12 @@ REL_TIME_TAIL = re.compile(
     r"(刚刚|昨天|前天)\s*$")
 
 BAD_IMAGE = re.compile(
-    r"logo|icon|avatar|head[-_]?img|qrcode|ewm|erweima|blank|spacer|pixel|"
+    r"logo|icon|avatar|head[-_]?img|qr[-_]?code|ewm|erweima|blank|spacer|pixel|"
     r"loading|placeholder|/ad[s]?/|banner|button|btn_|share|weixin|weibo|"
+    # 实测两例：界面新闻正文区的「下载APP」推广块是 qr-code-s.jpg（旧词表只有
+    # `qrcode`，带连字符的写法漏过，每篇都白占一个图位）；
+    # 卫星社页脚带 i/wechat.png 与 i/sites/cn/cn-license.png（209 张）。
+    r"wechat|licen[cs]e|"
     r"\.svg$", re.I)
 
 # 站点装饰图与占位图。实测中新网图集页会把这些东西当「新闻图」抓下来：
@@ -75,6 +150,31 @@ BAD_IMAGE2 = re.compile(
 # 它们和大图内容相同、只是更小 —— 功能机上等于白占一个图位。
 # 只看文件名，不对整条 URL 用 `^`（那样永远匹配不到）。
 THUMB_NAME = re.compile(r"^(wc)?\d{2,4}x\d{2,4}_", re.I)
+
+# **后缀**形式的尺寸变体：「1795…_a700x398.jpg」「ridge-maxresdefault-22-630x354.jpg」。
+# 实测界面新闻把同一张主图发两遍（`_a700x398` 缩略 + 原图），一张正文图占掉两个图位；
+# 少数派用 `-630x354` 后缀。前缀式由 THUMB_NAME 拦，后缀式只能在这里归一化。
+SIZE_SUFFIX = re.compile(
+    r"(?:[_-][a-z]?\d{2,4}x\d{2,4}|[_-]w\d{2,4}|[_-]q\d{1,3})$", re.I)
+
+
+def _img_key(url: str) -> str:
+    """把「同一张图的不同尺寸」归到同一个 key，用于去重。
+
+    只归一化**文件名**里的尺寸后缀，域名与目录保持原样 ——
+    不同文章的图目录不同，跨文章不会误合并。
+    """
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return url
+    path = parts.path
+    head, _, name = path.rpartition("/")
+    stem, dot, ext = name.rpartition(".")
+    if not dot:
+        stem, ext = name, ""
+    stem = SIZE_SUFFIX.sub("", stem)
+    return "%s://%s%s/%s.%s" % (parts.scheme, parts.netloc, head, stem, ext.lower())
 
 # 「这个容器其实是导航菜单」的判据。
 #
@@ -136,6 +236,11 @@ META_LINE = re.compile(
 def _is_meta_line(text: str) -> bool:
     """短小的版面元信息（来源/编辑/原创声明/版权/Cookie 政策），不是正文内容。"""
     t = (text or "").strip()
+    # 以 © 开头的图片署名/版权行：卫星社的图注是
+    # 「© 照片 : U.S. Marine Corps photo by Lance Cpl. … / Public Domain / …」，
+    # 长度轻松超过 200 字，下面的长度闸门挡不住，只能按**开头字符**判。
+    if t.startswith("©") or t[:2].lower() == "(c":
+        return True
     # 括号包裹的署名行：「【编辑：王祎】」「（责任编辑：张三）」
     # 中新网每篇末尾都有，功能机上占掉一行。
     inner = re.sub(r"^[【（(\[]\s*|\s*[】）)\]]$", "", t)
@@ -145,14 +250,28 @@ def _is_meta_line(text: str) -> bool:
     # 再按 60 字判其余元信息。顺序反了会把长 cookie 条漏出去（实际踩过）。
     if len(t) <= 240 and UI_LINE.match(t):
         return True
+    # 版权/备案行经常超过 60 字（卫星社那条连 ICP 备案号一起有 90 字），
+    # 会被下面的长度闸门直接放行。所以在这里单独判一次：
+    # 要求**整行没有一个句号** —— 正文段落不会这样，页脚才会。
+    if len(t) <= 200 and "。" not in t and FOOTER_LINE.search(t):
+        return True
     if len(t) > 60:
         return False
     if DATE_LINE.match(t):
         return True
     if META_LINE.search(t):
         return True
-    # 版权行与 Cookie 政策行通常出现在正文末尾，靠特征词识别
-    return bool(FOOTER_LINE.search(t))
+    # 版权行与 Cookie 政策行通常出现在正文末尾，靠特征词识别。
+    #
+    # 但**句号结尾的完整句子不是页脚**：实测「该影片的版权方表示，此次授权
+    # 覆盖了包括中国大陆、港澳台在内的多个地区…」（58 字）会被旧逻辑当页脚删掉，
+    # 正文中间凭空少一段。真页脚不会是一句有头有尾的话，除非它以页脚词开头
+    # （「版权所有，未经许可不得转载。」）。宁可多留一行，不能吃掉正文。
+    if FOOTER_LINE.search(t):
+        if "。" in t and not FOOTER_LINE.match(t):
+            return False
+        return True
+    return False
 
 
 # 正文尾部常见的非内容行。实测界面新闻末尾是
@@ -171,9 +290,19 @@ META_ANY = re.compile(r"^(本文字数|阅读完需|阅读时长|预计阅读|�
 
 # 纯日期/时间行（如 ifanr 正文首段的「2026-11-22 09:35」）。
 # 它有冒号，会被「含标点」判据误当成正文，所以单独拦。
+# 也覆盖不带年份的「11月27日, 20:30」—— 卫星社推荐位卡片下方的相对时间就是这种。
+#
+# **日期与时间之间的逗号必须显式允许**：卫星社实际写法是「11月27日, 20:30」
+# （中文逗号、英文逗号、空格三种都有），旧模式要求 `日` 后面紧跟空白，
+# 遇到逗号直接失配 —— 结果这类行既没被当元信息、也没被判脏，
+# 109 条卫星社文章里有 72 条的尾部时间行就这么一直留着。
 DATE_LINE = re.compile(
-    r"^\s*\d{4}\s*[-/年]\s*\d{1,2}\s*[-/月]\s*\d{1,2}\s*日?"
-    r"(\s+\d{1,2}:\d{2}(:\d{2})?)?\s*$")
+    r"^\s*(\d{4}\s*[-/年]\s*)?\d{1,2}\s*[-/月]\s*\d{1,2}\s*日?"
+    r"(\s*[,，]?\s*\d{1,2}:\d{2}(:\d{2})?)?"
+    # 允许一个括号后缀：卫星社正文首行是
+    # 「2026年11月27日, 18:08 (更新: 2026年11月28日, 06:26)」，
+    # 只认裸日期的话这行会被当正文留在最前面，功能机上一整行全是时间。
+    r"(\s*[（(][^）)]{0,40}[）)])?\s*$")
 
 # 界面控件文案。实测 CGTN 首段是 cookie 同意条、SOFREP 首段是
 # 「Already have an account? Sign in」。这些是 UI，不是文章内容。
@@ -342,10 +471,43 @@ def img_name(url: str) -> str:
     return img_hash(url) + ".jpg"
 
 
+def _is_sized(url: str) -> bool:
+    """文件名是否带尺寸后缀（`_a700x398` / `-630x354` 这类缩略图）。"""
+    name = urlsplit(url).path.rsplit("/", 1)[-1]
+    stem = name.rpartition(".")[0] or name
+    return bool(SIZE_SUFFIX.search(stem))
+
+
+# 图片所在容器若是这些，说明它属于推荐位/侧栏/页脚，与本文无关。
+#
+# **不能直接用 BAD_BLOCK**：那里面有 article__header，而卫星社的**本文主图**
+# 恰恰在 article__header → article__announce → media 里，用它会把主图一起干掉。
+# 所以这里另列一份「只描述非正文区」的窄名单。
+BAD_IMG_BOX = re.compile(
+    r"article__article|only-title|top3-|related|relate|recommend|"
+    r"hot[-_]?list|rank|sidebar|side_bar|sidebox|footer|comment|"
+    r"guess|jm-app|share|social", re.I)
+
+
+def _in_junk_box(img: Node, levels: int = 4) -> bool:
+    """这张图是不是长在推荐位/侧栏/页脚的容器里。"""
+    p = img.parent
+    for _ in range(levels):
+        if p is None:
+            break
+        name = p.cls_id()
+        if name.strip() and BAD_IMG_BOX.search(name):
+            return True
+        p = p.parent
+    return False
+
+
 def _imgs_in(node: Node, base: str, limit: int = MAX_IMAGES) -> list[dict]:
-    out: list[dict] = []
+    cands: list[tuple[str, dict]] = []
     seen: set[str] = set()
     for img in node.find_all("img"):
+        if _in_junk_box(img):
+            continue
         url = _norm_image_url(img.attrs.get("src", ""), base)
         if not url or url in seen:
             continue
@@ -360,8 +522,27 @@ def _imgs_in(node: Node, base: str, limit: int = MAX_IMAGES) -> list[dict]:
         seen.add(url)
         # r = 取图时的 Referer。实测部分 CDN 会拒掉"Referer 等于图片自身"的请求
         # （直接 TCP 重置），必须给文章页地址或不给。没抓到文章地址时退回站点根。
-        out.append({"u": url, "h": img_hash(url), "n": img_name(url),
-                    "a": (img.attrs.get("alt") or "")[:40], "r": _referer_of(base)})
+        cands.append((url, {"u": url, "h": img_hash(url), "n": img_name(url),
+                            "a": (img.attrs.get("alt") or "")[:40],
+                            "r": _referer_of(base)}))
+
+    # 同一张图的尺寸变体只留一张：优先留**不带尺寸后缀**的原图。
+    # 服务端会按 img_max_width 缩，原图质量更好，也省得一张图占两个图位。
+    order: list[str] = []
+    best: dict[str, tuple[str, dict]] = {}
+    for url, meta in cands:
+        key = _img_key(url)
+        if key not in best:
+            order.append(key)
+            best[key] = (url, meta)
+            continue
+        old_url, _ = best[key]
+        if _is_sized(old_url) and not _is_sized(url):
+            best[key] = (url, meta)        # 后来的原图替换掉先出现的缩略版
+
+    out: list[dict] = []
+    for key in order:
+        out.append(best[key][1])
         if len(out) >= limit:
             break
     return out
@@ -500,11 +681,15 @@ def _collect_blocks(node: Node, out: list[str], depth: int = 0,
         if _is_recommend_head(ch):
             stop[0] = True
             return
-        # 命中黑名单的子树整棵跳过。
+        # 命中黑名单的子树整棵跳过 —— 但**先把里面的导语捞出来**。
+        # 卫星社的 article__header 既含标题/日期，也含电头导语；一刀剪掉就丢了导语。
         # 界面新闻的推荐位是 <li class="only-title__item">，原逻辑照样当正文收，
         # 一篇 200 字的短讯会被掺进 10 条别的新闻标题（实测 743 字里只有 1 段是真的）。
         name = ch.cls_id()
         if name.strip() and BAD_BLOCK.search(name):
+            lead = _harvest_lead(ch)
+            if lead and _para_ok(lead) and lead not in out:
+                out.append(lead)
             continue
         if ch.tag in BLOCK_TAGS:
             txt = re.sub(r"\s+", " ", ch.text()).strip()
@@ -515,7 +700,9 @@ def _collect_blocks(node: Node, out: list[str], depth: int = 0,
 
 
 def _collect_leaf_blocks(node: Node, out: list[str], depth: int = 0,
-                         stop: list[bool] | None = None) -> None:
+                         stop: list[bool] | None = None,
+                         start_at: Node | None = None,
+                         state: dict | None = None) -> None:
     """兜底模式：把「没有**块级**子元素的容器」自身文本当成一段。
 
     为什么需要：卫星通讯社的正文是
@@ -541,6 +728,8 @@ def _collect_leaf_blocks(node: Node, out: list[str], depth: int = 0,
     """
     if stop is None:
         stop = [False]
+    if state is None:
+        state = {"started": start_at is None}
     if depth > 14 or stop[0]:
         return
     for ch in node.children:
@@ -550,11 +739,25 @@ def _collect_leaf_blocks(node: Node, out: list[str], depth: int = 0,
             continue
         if ch.tag in SKIP_TAGS:
             continue
+        if start_at is not None and not state["started"]:
+            # 与 _collect_blocks 同理：标题之前的一切都不收。
+            # 这条兜底现在**每次都会跑**（要和块级模式比长度），
+            # 少了这个锚点，InfoQ 那类「标题前有一大段全站投稿引导」的页面
+            # 就会把引导文案重新捞回来（自检用例直接复现）。
+            if ch is start_at:
+                state["started"] = True
+                continue
+            _collect_leaf_blocks(ch, out, depth + 1, stop, start_at, state)
+            continue
         if _is_recommend_head(ch):
             stop[0] = True
             return
         name = ch.cls_id()
         if name.strip() and BAD_BLOCK.search(name):
+            # 与 _collect_blocks 同理：剪掉之前先捞导语（卫星社的电头在 header 里）
+            lead = _harvest_lead(ch)
+            if lead and _para_ok(lead) and lead not in out:
+                out.append(lead)
             continue
         if ch.tag in BLOCK_TAGS:
             txt = re.sub(r"\s+", " ", ch.text()).strip()
@@ -577,7 +780,7 @@ def _collect_leaf_blocks(node: Node, out: list[str], depth: int = 0,
                     and not (len(txt) <= 80 and REL_TIME_TAIL.search(txt))):
                 out.append(txt)
             continue
-        _collect_leaf_blocks(ch, out, depth + 1, stop)
+        _collect_leaf_blocks(ch, out, depth + 1, stop, start_at, state)
 
 
 def _looks_like_prose(text: str) -> bool:
@@ -597,6 +800,21 @@ def _looks_like_prose(text: str) -> bool:
     if len(t) >= 30:
         return True
     return bool(re.search(r"[。！？，；：、.!?;:,]", t))
+
+
+# 句末标点。用来区分「真段落」和「菜单/页脚碎片」：
+# 导航菜单、语言列表、标签云再长，也不会出现句号。
+SENT_END = re.compile(r"[。！？.!?]")
+
+
+def _sentence_chars(paras: list[str]) -> int:
+    """这些段落里「带句末标点的字数」合计（用于比较两种收集模式谁更像正文）。
+
+    不能用 `_looks_like_prose`：它只看「长度 ≥ 30」，而 CGTN 的语言菜单
+    首行是把十几个语种名连成一整行（远超 30 字）、却没有一个句号，
+    照样会被算成正文。要求句末标点才能把这类碎片排除掉。
+    """
+    return sum(len(p) for p in paras if SENT_END.search(p))
 
 
 def _strip_leading_noise(paras: list[str], keep: int = 6) -> list[str]:
@@ -676,6 +894,17 @@ NAV_LINE = re.compile(
 # 且整行没有句号（标题不会带句末标点）。
 JUNK_TAIL_LINE = re.compile(r"(\d+\s*(秒|分钟|小时|天|周)前|20\d{2}-\d{1,2}-\d{1,2})\s*$")
 
+# 分享条。卫星社每篇末尾都有一行「公众号小程序WeChatWeiboBilibili」（实测 37 条），
+# 是几个平台入口名连在一起、没有一个标点。
+#
+# 判据必须同时要求「多个平台名」和「短行 + 无句号」：
+# 正文里正常提到「微信」「抖音」的段落（IT之家、华尔街见闻都有）长度远超 80 字、
+# 且必然带标点，不会被误判。只写一个 `微信` 就会误伤，这点试过。
+SHARE_BAR = re.compile(
+    r"(?:WeChat|Weibo|Bilibili|Weixin|QQ空间|小红书|抖音)"
+    r"[^\n]{0,12}?(?:WeChat|Weibo|Bilibili|Weixin|QQ空间|小红书|抖音)|"
+    r"^(?:公众号|小程序|分享到|分享至)[^\n]{0,24}$", re.I)
+
 
 def _is_nav_line(text: str) -> bool:
     t = (text or "").strip()
@@ -688,7 +917,8 @@ def _is_junk_tail_line(text: str) -> bool:
     t = (text or "").strip()
     if len(t) > 80 or "。" in t:
         return False
-    return bool(JUNK_TAIL_LINE.search(t)) or bool(REL_TIME_TAIL.search(t))
+    return (bool(JUNK_TAIL_LINE.search(t)) or bool(REL_TIME_TAIL.search(t))
+            or bool(SHARE_BAR.search(t)))
 
 # 尾部内联残留：WordPress 的「The post … appeared first on …」。
 # 它被拼在最后一段的句尾，不是独立行，只能对末段做正则删。
@@ -731,7 +961,10 @@ def _cut_at_end_marker(paras: list[str]) -> list[str]:
     n = len(paras)
     if n < 5:
         return paras
-    for i in range(max(3, int(n * 0.34)), n - 1):
+    # 上界是 n 而不是 n-1：边界行**恰好是最后一行**是最常见的情况
+    # （卫星社正文末尾就是「© 2026 Sputnik (卫星社) …」），
+    # 用 n-1 会让这一行永远落在扫描范围之外，怎么都不会被截掉。
+    for i in range(max(3, int(n * 0.34)), n):
         if CUT_TAIL.match(paras[i].strip()):
             return paras[:i]
     return paras
@@ -823,6 +1056,8 @@ def body_has_junk(body: str) -> bool:
         return True
     for t in lines:
         if len(t) <= 80 and REL_TIME_TAIL.search(t):
+            return True
+        if len(t) <= 80 and SHARE_BAR.search(t):
             return True
         if TAIL_NOISE.search(t) or _is_meta_line(t):
             return True
@@ -960,15 +1195,36 @@ def extract_article(html: str, base_url: str, selector_hint: str = "",
     paras = _dedupe(paras)
 
     body = "\n".join(paras)
-    if len(re.sub(r"\s+", "", body)) < 100:
-        # 兜底一：再试「div 裸文本」模式（卫星社这类没有 p 的站点）。
-        # 两种模式取字多的那个 —— 有的站点正文一半在 p、一半在 div 里。
-        leaf_paras: list[str] = []
-        _collect_leaf_blocks(best, leaf_paras)
-        leaf_paras = _dedupe(leaf_paras)
-        leaf_body = "\n".join(leaf_paras)
+    # 兜底一：再试「div 裸文本」模式（卫星社这类没有 p 的站点）。
+    # 两种模式取字多的那个 —— 有的站点正文一半在 p、一半在 div 里。
+    #
+    # **触发条件不能只看字数**：卫星社的正文是
+    # `<div class="article__block"><div class="article__text">…纯文本…</div></div>`，
+    # 块级模式只收到导语里那句引言（1 段 108 字），而电头补捞又会先塞进 100~200 字，
+    # 两者叠加后总字数轻松越过 100 的门槛 —— leaf 模式再也不跑，
+    # 正文只剩一句引言，后面 6 段全丢（实测「北京驶出的客运列车」那篇只剩 108 字）。
+    #
+    # 但**不能改成「无条件比长度」**：CGTN 的整页语言菜单（Albanian Shqip /
+    # Arabic العربية / …共 60 行）比正文还长，无条件取长者会把导航当正文
+    # （实测一篇 1236 字的稿子变成 2995 字全是语言列表）；界面新闻的
+    # 「暂无评论哦」「热门排行」也会被顺带捞进来。
+    #
+    # 所以比较的是**「像正文的字数」**（`_sentence_chars`：含句末标点），
+    # 且要求 leaf 模式**多出 50% 以上**才切换 —— 菜单、页脚这类碎片即使条数多，
+    # 单条都短且没有标点，凑不出这个差距：
+    #   卫星社 108 → 700 字（6.5 倍，切换，正文补齐）
+    #   CGTN   333 → 371 字（1.1 倍，不切，避免语言菜单）
+    #   界面   345 → 379 字（1.1 倍，不切，避免评论/排行）
+    leaf_paras: list[str] = []
+    _collect_leaf_blocks(best, leaf_paras, start_at=start_at)
+    leaf_paras = _dedupe(leaf_paras)
+    leaf_body = "\n".join(leaf_paras)
+    if len(body) < 100:
+        # 块级模式几乎没收到东西：leaf 只要更长就用它（原行为）
         if len(leaf_body) > len(body):
             paras, body = leaf_paras, leaf_body
+    elif _sentence_chars(leaf_paras) > _sentence_chars(paras) * 1.5:
+        paras, body = leaf_paras, leaf_body
 
     # 兜底二：全文档所有 p。
     #
@@ -1012,6 +1268,18 @@ def extract_article(html: str, base_url: str, selector_hint: str = "",
     paras = _strip_leading_noise(paras)
     # 以及结尾的声明/版权/推广行
     paras = _strip_trailing_noise(paras)
+    # 电头必须是第一段。卫星社在正文之前还有一个「俄罗斯在乌克兰的特别军事行动」
+    # 小标题 + 背景段落（「俄罗斯总统2月21日签署承认两国的总统令…」），
+    # leaf 模式按 DOM 顺序会把它排在电头前面 —— 用户点开先看到一大段背景，
+    # 这条新闻最核心的第一句反而在第二段（实测 2 条）。
+    #
+    # **必须放在 `_strip_leading_noise` 之后**：那一步是按「从头连续弹出不像正文的行」
+    # 工作的，先把电头挪到最前，它会立刻停在电头上，后面的导航行（
+    # 「俄罗斯卫星通讯社简体俄羅斯衛星通訊社繁體」）就再也清不掉了。
+    # 这里只做「把已经在正文里的电头挪到最前」，不新造内容。
+    _lead = _harvest_lead(best)
+    if _lead and _lead in paras and paras[0] != _lead:
+        paras = [_lead] + [p for p in paras if p != _lead]
     body = "\n".join(paras)
 
     # 最后的保险：万一选中的容器仍然是导航（selector 配错、页面改版），

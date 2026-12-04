@@ -56,13 +56,30 @@ FULL_MIN_PARAS = 5                # 段数达到这个数才可能是全文
 FULL_MIN_CHARS = 250              # 配套的最低字数（兜底，不是主判据）
 FULL_ENOUGH_CHARS = 1500          # 单段长文（无换行的通讯社稿）按长度兜底
 
+# feed 自带内容被站点**截断**的标记。
+#
+# 开源中国的 RSS 每条都在 190 字左右切一刀、以 ASCII 省略号收尾（实测 50/50 条），
+# 而它的原文页是纯 SPA（`<div id="app"></div>`），常规抓取拿不到正文。
+# 旧逻辑里 oschina 配了 `feed_full: true`，于是这些截断内容被当成全文永久锁死，
+# 用户点开永远只有半句话 —— 这就是「仅摘抄到省略部分」的来源。
+#
+# 只认 ASCII 的三点 `...`：中文正文用「……」收尾是正常修辞
+# （实测量子位有一篇就是这么结尾的），把它也判成截断会白白多抓一次。
+TRUNC_TAIL = re.compile(r"\.\.\.\s*$")
+
 
 def count_paras(text: str) -> int:
     return len([p for p in (text or "").split("\n") if p.strip()])
 
 
+def is_truncated(text: str) -> bool:
+    return bool(TRUNC_TAIL.search(text or ""))
+
+
 def is_full_text(text: str) -> bool:
     """feed 自带的内容够不够当全文用。不够就留 state=0，等后台去抓原文。"""
+    if is_truncated(text):
+        return False
     n = len(text or "")
     if n >= FULL_ENOUGH_CHARS:
         return True
@@ -195,7 +212,8 @@ def _pick_content(*candidates: str, mode: str = "") -> tuple[str, int]:
         return best, 0
     if mode == "full":
         # 强制视为全文：只要有点内容就不再去抓。
-        return best, (1 if best else 0)
+        # **但截断的内容不算全文** —— 否则站点在 feed 里切一刀，用户就永远只看半句。
+        return best, (1 if best and not is_truncated(best) else 0)
     return (best, 1) if is_full_text(best) else (best, 0)
 
 
@@ -214,12 +232,10 @@ def _from_rss(it, source_id: str, base_url: str,
     el = it.find("content:encoded", NS)
     if el is not None and el.text:
         enc = el.text
-    for extra in it.findall("media:content", NS) or it.findall("media:thumbnail", NS):
-        pass  # 媒体扩展暂不用：正文图从正文里取更准
 
     body, state = _pick_content(enc, raw_desc, mode=feed_body)
-    if feed_full and body:
-        state = 1        # 该源的 feed 即全文，不再抓原文
+    if feed_full and body and not is_truncated(body):
+        state = 1        # 该源的 feed 即全文，不再抓原文（被截断的不算全文）
     summary = clip(html_to_text(raw_desc) or body, 400)
     published = parse_date(_text(it, "pubDate") or _text(it, "dc:date"))
     author = _text(it, "author") or _text(it, "dc:creator")
@@ -253,8 +269,8 @@ def _from_atom(it, source_id: str, base_url: str,
     if el is not None and el.text:
         enc = el.text
     body, state = _pick_content(enc, raw, mode=feed_body)
-    if feed_full and body:
-        state = 1        # 该源的 feed 即全文，不再抓原文
+    if feed_full and body and not is_truncated(body):
+        state = 1        # 该源的 feed 即全文，不再抓原文（被截断的不算全文）
     summary = clip(html_to_text(raw) or body, 400)
     published = parse_date(_text(it, "atom:published") or _text(it, "atom:updated"))
     author = ""

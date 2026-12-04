@@ -38,7 +38,7 @@ def load_cfg():
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--yes", action="store_true")
-    ap.add_argument("--only", default="", help="tails / paywall / reset，逗号分隔")
+    ap.add_argument("--only", default="", help="tails / paywall / reset / dedupe / imgs，逗号分隔")
     ap.add_argument("--show", type=int, default=5)
     args = ap.parse_args()
     todo = set(x for x in args.only.split(",") if x) or {"tails", "paywall", "reset", "dedupe"}
@@ -128,6 +128,52 @@ def main() -> int:
                 conn.execute("UPDATE articles SET shadow=1 WHERE id=?", (hid,))
             conn.commit()
             print("  已隐藏 %d 条" % len(hidden))
+
+    # ---- 5. 清掉存量里已入库的无关图片 ------------------------------------
+    # 2026-12-04 扩充了 BAD_IMAGE（qr-code / wechat / license）与尺寸变体去重，
+    # 但那只影响**新抓**的文章；旧文章里已经存着的二维码、分享图、同一张图的
+    # 缩略副本还在，用户点开照样白占图位。这里按新规则就地过滤 img_json，
+    # 不需要联网重抓。
+    if "imgs" in todo:
+        rows = conn.execute(
+            "SELECT id, source_id, url, img_json FROM articles"
+            " WHERE shadow=0 AND COALESCE(img_json,'') NOT IN ('', '[]')").fetchall()
+        changed = []
+        for r in rows:
+            try:
+                imgs = json.loads(r["img_json"] or "[]")
+            except (ValueError, TypeError):
+                continue
+            if not isinstance(imgs, list):
+                continue
+            kept, seen = [], {}
+            for it in imgs:
+                u = (it or {}).get("u") or ""
+                if not u or extract._norm_image_url(u, r["url"] or "") == "":
+                    continue          # 命中黑名单：二维码/分享图/装饰图/缩略副本
+                key = extract._img_key(u)
+                if key in seen:
+                    # 同一张图的尺寸变体只留一张，优先保留不带尺寸后缀的原图
+                    old_i = seen[key]
+                    if (extract._is_sized(kept[old_i]["u"])
+                            and not extract._is_sized(u)):
+                        kept[old_i] = it
+                    continue
+                seen[key] = len(kept)
+                kept.append(it)
+            if len(kept) != len(imgs):
+                changed.append((r["id"], r["source_id"], len(imgs), len(kept), kept,
+                                [i.get("u", "") for i in imgs if i not in kept]))
+        print("[imgs] 需要清图 %d / %d 条" % (len(changed), len(rows)))
+        for cid, sid, lo, ln, _k, dropped in changed[:args.show]:
+            print("  %-16s %d->%d  去掉 %s" % (
+                sid, lo, ln, (dropped[0].rsplit("/", 1)[-1][:34] if dropped else "")))
+        if args.yes and changed:
+            for cid, sid, lo, ln, kept, _d in changed:
+                conn.execute("UPDATE articles SET img_json=? WHERE id=?",
+                             (json.dumps(kept, ensure_ascii=False), cid))
+            conn.commit()
+            print("  已清理 %d 条" % len(changed))
 
     if not args.yes:
         print("\n以上是预览。加 --yes 执行。提醒：先停/重启服务，避免旧进程写回脏数据。")

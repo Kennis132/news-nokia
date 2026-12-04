@@ -41,7 +41,6 @@ if sys.version_info < (3, 10):
 
 import ai_classify                 # noqa: E402
 import ask                         # noqa: E402
-import summary                     # noqa: E402
 import extract                     # noqa: E402
 import feeds                       # noqa: E402
 import imgproc                     # noqa: E402
@@ -109,33 +108,15 @@ DEFAULT_CONFIG = {
     "img_quality": 80,          # JPEG 质量
     "img_shrink_over": 61440,   # 超过 60KB 才缩（小图不动，避免无谓lossy重压）
     "sources": [],
-    # AI 每日总结。api_key 留空时复用顶层 api_key（两处任一有值即可）。
-    "summary": {
-        "enabled": True,
+    # 大模型凭据（外文翻译 / AI 分类共用）。这里**只有凭据，没有功能开关**。
+    # 历史上有过两代段名：`ask`（问AI 时代）与 `summary`（每日总结时代）。
+    # 两个功能都已下线，段名统一收敛到 `model`，见 load_config 的迁移逻辑。
+    "model": {
         "api_key": "",
         "api_url": "https://api.deepseek.com/anthropic/v1/messages",
         "model": "deepseek-flash",
-        # 阶段 A 只需吐一行编号，120 token 足够；温度压低求稳定。
-        "pick_tokens": 120,
-        "pick_timeout": 45,
-        "pick_temp": 0.2,
-        # 阶段 B 要写 2000~3500 字，按中文约 1.5 字/token 估 4200 足够；
-        # 150 秒上限与实测 14 秒留了 10 倍余量（外网抖动时真的会慢）。
-        "write_tokens": 4200,
-        "write_timeout": 150,
-        "write_temp": 0.35,
-        # 后台是否预生成「昨日」各领域：开着一开就有人能秒开，
-        # 关掉则全部按需生成（省调用，但第一次点要等 15 秒）。
-        "prefetch": True,
-        # 预生成白名单：只对这些领域自动生成，「all」代表全部要闻。
-        # 名单外的领域不自动做，但**点开仍可现生成**（能力不砍，只是不预花钱）。
-        # 实测 12 领域+全部要闻 147,124 token/天，只留这四项 55,594（省 62%）。
-        # 留空表示不限（升级前的行为），见 summary.whitelist()。
-        "cats": ["国际", "数码", "军事", "all"],
-        # 后台每次循环最多补生成几个领域：一次 15 秒，12 个领域十几分钟备齐。
-        "batch": 2,
-        # 每天每个领域最多允许点几次「重新生成」，防止把模型当免费算力用。
-        "regen_per_day": 2,
+        "max_tokens": 500,
+        "timeout": 20,
     },
     # 外文翻译。api_key 与问答共用 ask.api_key，不单独配。
     "translate": {
@@ -180,6 +161,43 @@ def home_only(f: str, q: str, only_star: bool, only_unread: bool,
 
 # ---------------------------------------------------------------- 配置
 
+def merge_model_cfg(cfg: dict) -> dict:
+    """把大模型凭据收敛到 `model` 段（就地修改并返回 cfg）。
+
+    段名改过两次：`ask`（问AI）→ `summary`（每日总结）→ `model`。
+    两个功能都已下线，但**翻译和 AI 分类还在用同一个 key** ——
+    所以不能简单删段，否则升级上来的机器会「翻译静默失效」。
+
+    只搬 api_key / api_url / model 三个键；总结专用的 pick_tokens、
+    write_tokens、cats 之类直接丢弃，留着只会误导后来人。
+    单独抽成函数是为了能被自检直接测（load_config 要读文件，不好造场景）。
+
+    **顺序很关键**：先搬旧段、再叠新段、最后用默认值补齐。
+    反过来（先拿 DEFAULT_CONFIG 当底、再往里填）会踩坑 ——
+    默认值 `model="deepseek-flash"` 是非空的，`if not out.get(k)` 永远为假，
+    用户旧配置里自定义的模型名和 api_url 就**搬不过来了**。
+    """
+    out: dict = {}
+    for seg in ("ask", "summary"):            # 越靠后优先级越高
+        old = cfg.get(seg)
+        if not isinstance(old, dict):
+            continue
+        for k in ("api_key", "api_url", "model"):
+            if old.get(k):
+                out[k] = old[k]
+    cur = cfg.get("model")
+    if isinstance(cur, dict):
+        for k, v in cur.items():
+            if v not in (None, "") or k not in out:
+                out[k] = v
+    base = dict(DEFAULT_CONFIG["model"])
+    base.update(out)
+    cfg["model"] = base
+    cfg.pop("summary", None)
+    cfg.pop("ask", None)
+    return cfg
+
+
 def load_config() -> dict:
     cfg = dict(DEFAULT_CONFIG)
     # 新机首次运行：发布包里只有 config.example.json，没有 data/config.json。
@@ -203,16 +221,7 @@ def load_config() -> dict:
     except Exception as exc:                     # noqa: BLE001
         sys.stderr.write("[warn] 配置读取失败：%s\n" % exc)
     cfg["ttl"] = dict(DEFAULT_CONFIG["ttl"], **(cfg.get("ttl") or {}))
-    # 嵌套段也要合并：用户只写了 api_key 时，timeout/model 不能丢。
-    # 老配置只有 `ask` 段（问AI 时代）：把 key/model/api_url 迁到 summary，
-    # 否则升上来的机器「每日总结」会因为没 key 而静默不可用。
-    _old_ask = cfg.get("ask") or {}
-    _sm = dict(DEFAULT_CONFIG["summary"], **(cfg.get("summary") or {}))
-    for _k in ("api_key", "api_url", "model"):
-        if not _sm.get(_k) and _old_ask.get(_k):
-            _sm[_k] = _old_ask[_k]
-    cfg["summary"] = _sm
-    cfg.pop("ask", None)     # 问AI 已下线，不再有这一段
+    merge_model_cfg(cfg)
     cfg["translate"] = dict(DEFAULT_CONFIG["translate"],
                             **(cfg.get("translate") or {}))
     cfg["ai_classify"] = dict(DEFAULT_CONFIG["ai_classify"],
@@ -448,72 +457,6 @@ def refresh_round(store: Store, cfg: dict, *, force: bool = False,
     return result
 
 
-def run_summary_prefetch(store: Store, cfg: dict) -> dict:
-    """把「昨日还没有总结」的领域排进生成队列。
-
-    只负责**排队**，真正生成在 SummaryWorker 里做 —— 这样预生成和
-    「用户点开没生成的领域」走同一条路，行为只有一份。
-
-    每次最多排 batch 个：一次 15 秒，一次排满 12 个会把队列占住三分钟，
-    期间用户点开任何领域都排在后面等。
-    """
-    stat = {"queued": 0, "skipped": ""}
-    if _WORKER is None:
-        stat["skipped"] = "no-worker"
-        return stat
-    scfg = cfg.get("summary") or {}
-    if not scfg.get("enabled", True) or not scfg.get("prefetch", True):
-        stat["skipped"] = "disabled"
-        return stat
-    if not ((scfg.get("api_key") or cfg.get("api_key") or "").strip()):
-        stat["skipped"] = "no-key"
-        return stat
-    if _WORKER.queue_len() > 0:
-        stat["skipped"] = "busy"
-        return stat
-    day = summary.yesterday()
-    batch = max(1, int(scfg.get("batch") or 2))
-    # 条数多的领域优先：看的人多，命中率最高。「全部要闻」放最后，
-    # 它输入最大、也最慢，但有了单领域内容后偶尔慢一点没人在意。
-    cats = [c for c, n in summary.cats_for_day(store, day) if n >= summary.MIN_ITEMS]
-    cats.sort(key=lambda c: -dict(summary.cats_for_day(store, day)).get(c, 0))
-    # 白名单过滤放在排序之后、排队之前：只省「预生成」这一笔固定开销，
-    # 名单外的领域点开照样能现生成（那条路走 _summary 的 ensure）。
-    wl = summary.whitelist(cfg)
-    # 白名单按中文领域名硬匹配，而领域名来自 sources 的 category。
-    # 哪天某个源把「数码」改成「数字产品」，这四个名字就一个都匹配不上，
-    # 表现为「每天早上所有领域都显示未生成」，日志里却什么都没有。
-    # 所以这里主动区分「配置错位」和「今天确实没新闻」：
-    #   前者一个都不存在于当日领域 → 打日志 + 标记 no-match（可事后查）
-    #   后者名字对得上、只是条数不够 → 属于正常，静默跳过
-    if wl is not None:
-        named = [c for c in wl if c != summary.ALL_CAT]
-        avail = {c for c, _ in summary.cats_for_day(store, day)}
-        if named and not (avail & set(named)):
-            stat["skipped"] = "no-match"
-            sys.stderr.write(
-                "[summary] 白名单与当日领域零交集，本轮不预生成。\n"
-                "          名单：%s\n"
-                "          当日：%s\n"
-                "          多半是 summary.cats 里的名字和源配置的 category 对不上，"
-                "改一处即可。\n"
-                % ("、".join(wl), "、".join(sorted(avail)) or "（空）"))
-            return stat
-    for cat in cats + [summary.ALL_CAT]:
-        if stat["queued"] >= batch:
-            break
-        if wl is not None and cat not in wl:
-            continue
-        row = store.get_summary(day, cat)
-        if row is not None and row["state"] == 1:
-            continue
-        if row is not None and row["state"] == 2:
-            continue          # 当天已判失败，不再反复打模型
-        if _WORKER.request(day, cat):
-            stat["queued"] += 1
-    return stat
-
-
 def run_ai_classify(store: Store, cfg: dict, limit: int = 0) -> dict:
     """给一批「规则判不出」的文章补分类。返回统计。
 
@@ -610,77 +553,6 @@ def prune_images(store: Store, cfg: dict) -> tuple[int, int]:
     return removed, freed
 
 
-class SummaryWorker(threading.Thread):
-    """每日总结的生成队列。**单线程顺序做，一次一个领域。**
-
-    为什么要有独立线程而不是在请求里同步生成：一次 10~20 秒。
-    功能机上「点一下 → 白屏 12 秒」是最糟的体验，而且 Opera 转码器
-    取源站约 25 秒硬超时，慢一点就整页白掉。改成「立即返回生成中页面 +
-    3 秒自动刷新」后，请求永远在 100ms 内返回，用户能看到进度。
-
-    为什么单线程：模型接口对并发很敏感，两个领域同时生成会互相拖慢，
-    而且这台机器同时还在抓 37 个源。排队做，一次 15 秒，12 个领域也就三分钟。
-    """
-
-    def __init__(self, store: Store, cfg: dict) -> None:
-        super().__init__(daemon=True, name="summary")
-        self.store, self.cfg = store, cfg
-        self._q: list[tuple[str, str]] = []
-        self._busy: set[tuple[str, str]] = set()
-        self._lock = threading.Lock()
-        # 正在生成/排队中的，页面据此显示「生成中」而不是缓存内容
-        self.done_counter = 0
-
-    def request(self, day: str, cat: str) -> bool:
-        """入队。返回 True 表示「现在需要等」，False 表示已经在队列里。"""
-        key = (day, cat)
-        with self._lock:
-            if key in self._busy:
-                return True
-            self._busy.add(key)
-            self._q.append(key)
-            return True
-
-    def pending(self, day: str, cat: str) -> bool:
-        with self._lock:
-            return (day, cat) in self._busy
-
-    def queue_len(self) -> int:
-        with self._lock:
-            return len(self._q)
-
-    def run(self) -> None:
-        while True:
-            with self._lock:
-                key = self._q.pop(0) if self._q else None
-            if key is None:
-                time.sleep(1.0)
-                continue
-            day, cat = key
-            t0 = time.time()
-            try:
-                res = summary.build(self.store, self.cfg, day, cat)
-            except Exception as exc:                 # noqa: BLE001
-                res = {"ok": False, "err": "生成异常：%s" % exc,
-                       "n_items": 0, "n_picked": 0, "body": ""}
-            if not res["ok"]:
-                self.store.save_summary(day, cat, "", res.get("n_items", 0), 0,
-                                        summary.model_name(self.cfg), 2,
-                                        res.get("err") or "生成失败")
-            tk = res.get("tokens") or {}
-            sys.stderr.write("[sum] %s %s %s %d条→%d条 %d字 %.1fs 入%d出%d%s\n" % (
-                day, cat, "ok" if res["ok"] else "FAIL", res.get("n_items", 0),
-                res.get("n_picked", 0), len(res.get("body") or ""),
-                time.time() - t0, tk.get("in_tokens", 0), tk.get("out_tokens", 0),
-                (" " + res["err"]) if res.get("err") else ""))
-            with self._lock:
-                self._busy.discard(key)
-                self.done_counter += 1
-
-
-_WORKER = None            # SummaryWorker 实例，main() 里创建
-
-
 class Refresher(threading.Thread):
     """后台刷新线程：每 30 秒检查一次哪些源过期。"""
 
@@ -711,13 +583,6 @@ class Refresher(threading.Thread):
                                          % (st["updated"], st["called"]))
                 except Exception as exc:         # noqa: BLE001
                     sys.stderr.write("[ai-cat] %s\n" % exc)
-                # 每日总结的预生成放最后：它是唯一「一次要算 15 秒」的任务，
-                # 前面几件事做完再做，不会拖慢抓取。每次只做一个领域，
-                # 12 个领域十几分钟自然补齐；期间用户点开没生成的会现场生成。
-                try:
-                    run_summary_prefetch(self.store, self.cfg)
-                except Exception as exc:         # noqa: BLE001
-                    sys.stderr.write("[sum] prefetch %s\n" % exc)
                 now = time.time()
                 if now - self.last_prune > 6 * 3600:
                     removed = self.store.prune()
@@ -748,11 +613,6 @@ class Handler(BaseHTTPRequestHandler):
     server_version = "NewsNokia"
     sys_version = ""
     protocol_version = "HTTP/1.0"      # 老代理链路上更稳
-
-    # 进程内「重新生成」计数，键是 (日期, 领域)。放类属性而不是实例属性：
-    # BaseHTTPRequestHandler 每个请求都新建一个实例，放实例上等于每次都是 0，
-    # 限次就完全失效了。进程重启会清零，这是可接受的（重启本身很罕见）。
-    _regen_count: dict = {}
 
     # ---- 底层输出
 
@@ -942,9 +802,6 @@ class Handler(BaseHTTPRequestHandler):
                 self._sources(uid, qs, store)
             elif path == "/me":
                 self._me(uid, qs, store)
-            elif path == "/summary":
-                self._summary(uid, qs, store, cfg,
-                              notice=(qs.get("m") or [""])[0])
             else:
                 self._send(404, render.msg_page({"theme": "day", "font": "m"},
                                                 "页面不存在", "地址有误。", "/"))
@@ -1260,169 +1117,6 @@ class Handler(BaseHTTPRequestHandler):
                              % (aid, cost, len(title), len(body)))
         self._redirect(back + sep + "zh=1")
 
-    # ---- AI 每日总结
-
-    def _summary(self, uid: str, qs: dict, store: Store, cfg: dict,
-                 *, notice: str = "") -> None:
-        """领域列表页。没给 c 参数就是列表；给了 c 就渲染正文。"""
-        prefs = self._prefs(uid)
-        scfg = cfg.get("summary") or {}
-        day = (qs.get("day") or [""])[0].strip()
-        if not re.match(r"^\d{4}-\d{2}-\d{2}$", day):
-            day = summary.yesterday()
-        cat = (qs.get("c") or [""])[0].strip()
-
-        if not cat:
-            cats = summary.cats_for_day(store, day)
-            start, end = summary.day_range(day)
-            counts = store.day_cat_counts(start, end)
-            made = {}
-            for c in [summary.ALL_CAT] + [x[0] for x in cats]:
-                row = store.get_summary(day, c)
-                if row is not None:
-                    made[c] = row["state"]
-                elif _WORKER is not None and _WORKER.pending(day, c):
-                    made[c] = 0      # 排队中
-            # 白名单只影响**列表页摆什么**，不影响能做什么：名单外的领域
-            # 收进「其他领域」一页，点开照样现生成。功能机一屏装不下 13 项，
-            # 而名单外的东西点了要等十几秒，摆在首屏只会让人误点。
-            wl = summary.whitelist(cfg)
-            more = (qs.get("more") or [""])[0] == "1"
-            # 名单里的名字与源的分类名对不上时，页面会只剩「全部要闻」一项。
-            # 不解释的话看起来像功能坏了，这里直接说清是配置对不上。
-            if wl is not None and not more:
-                named = [c for c in wl if c != summary.ALL_CAT]
-                avail = {c for c, _ in cats}
-                if named and not (avail & set(named)):
-                    notice = notice or (
-                        "名单里的领域今天都没有新闻（%s）。若长期如此，"
-                        "检查 summary.cats 的名字与源的分类是否一致。"
-                        % "、".join(named))
-            if wl is None or more:
-                shown, hidden, show_all = cats, [], True
-            else:
-                shown = [(c, n) for c, n in cats if c in wl]
-                hidden = [(c, n) for c, n in cats if c not in wl]
-                show_all = summary.ALL_CAT in wl
-            visible = {c for c, _ in shown}
-            if show_all:
-                visible.add(summary.ALL_CAT)
-            self._send(200, render.summary_index_page(
-                uid=uid, prefs=prefs, day=day, cats=shown, made=made,
-                total=counts.get("all", 0), days=store.summary_days(),
-                is_yesterday=(day == summary.yesterday()),
-                pending=[c for c in made if made[c] == 0 and c in visible],
-                min_items=summary.MIN_ITEMS, notice=notice,
-                hidden=hidden, more=more, show_all=show_all))
-            return
-
-        row = store.get_summary(day, cat)
-
-        # 有成品、且没有正在重做，就直接渲染（这条路径一次模型都不调）
-        if (row is not None and row["state"] == 1
-                and not (_WORKER is not None and _WORKER.pending(day, cat))):
-            self._render_summary(uid, prefs, store, row, qs, notice)
-            return
-
-        # 条数不足：**先于任何缓存判断**。这是客观事实，比历史失败记录更准确，
-        # 而且旧记录里可能写着「当天只有 3 条新闻，不够成篇」这种半截话。
-        start0, end0 = summary.day_range(day)
-        n_day = store.day_cat_counts(start0, end0).get(cat, 0)
-        if n_day < summary.MIN_ITEMS:
-            self._send(200, render.msg_page(
-                prefs, "条数不够",
-                "这一天%s只有 %d 条新闻，不够成篇（至少要 %d 条）。"
-                % ("全部领域" if cat == summary.ALL_CAT else "「%s」" % cat,
-                   n_day, summary.MIN_ITEMS),
-                "/summary?s=%s&day=%s" % (uid, day)))
-            return
-
-        # 失败过就别再打模型，直接把原因说清楚
-        if row is not None and row["state"] == 2 and row["err"]:
-            start, end = summary.day_range(day)
-            n = store.day_cat_counts(start, end).get(cat, 0)
-            self._send(200, render.msg_page(
-                prefs, "暂时没有总结",
-                "%s。这一领域当天共 %d 条新闻。" % (row["err"], n),
-                "/summary?s=%s&day=%s" % (uid, day)))
-            return
-
-        # 没生成过：排队 + 立刻返回「生成中」页（3 秒自动刷新）。
-        # **绝不在这里同步等**：一次 10~20 秒，功能机上就是白屏，
-        # 而且 Opera 转码器约 25 秒硬超时，踩线整页白掉。
-        if not scfg.get("enabled", True):
-            self._send(200, render.msg_page(
-                prefs, "每日总结已关闭", "可以在电脑端设置里重新开启。",
-                "/summary?s=%s&day=%s" % (uid, day)))
-            return
-        if _WORKER is not None:
-            _WORKER.request(day, cat)
-            self._send(200, render.summary_wait_page(uid=uid, prefs=prefs,
-                                                     day=day, cat=cat))
-            return
-        # 没有 worker（比如被当作库导入）：退回同步生成，保证功能可用
-        row2, err = summary.ensure(store, cfg, day, cat)
-        if row2 is None:
-            self._send(200, render.msg_page(
-                prefs, "暂时没有总结", err or "生成失败",
-                "/summary?s=%s&day=%s" % (uid, day)))
-            return
-        self._render_summary(uid, prefs, store, row2, qs, notice)
-
-    def _render_summary(self, uid: str, prefs: dict, store: Store, row,
-                        qs: dict, notice: str = "") -> None:
-        secs = summary.parse_sections(row["body"])
-        try:
-            aid_map = {int(it["n"]): it["id"]
-                       for it in json.loads(row["items"] or "[]")
-                       if it.get("id")}
-        except (ValueError, TypeError):
-            aid_map = {}
-        pages = render.summary_pages(secs, aid_map)
-        try:
-            pno = int((qs.get("p") or ["1"])[0])
-        except ValueError:
-            pno = 1
-        self._send(200, render.summary_page(
-            uid=uid, prefs=prefs, day=row["day"], cat=row["cat"], sections=secs,
-            pages=pages, page_no=pno, n_items=row["n_items"],
-            n_picked=row["n_picked"],
-            chars=len(re.sub(r"\s", "", row["body"] or "")),
-            aid_map=aid_map, notice=notice))
-
-    def _summary_post(self, uid: str, form: dict, store: Store, cfg: dict) -> None:
-        """「重新生成」：入队后 PRG 回页面。点一次只排一次，刷新不会重复花钱。"""
-        day = (form.get("day") or "").strip()
-        cat = (form.get("c") or "").strip()
-        back = "/summary?s=%s&day=%s" % (uid, urllib.parse.quote(day))
-        if not re.match(r"^\d{4}-\d{2}-\d{2}$", day) or not cat:
-            self._redirect(back)
-            return
-        scfg = cfg.get("summary") or {}
-        if not scfg.get("enabled", True):
-            self._redirect(back + "&m=" + urllib.parse.quote("每日总结已在配置里关闭"))
-            return
-        # 限次：每领域每天最多点几次，避免把模型当免费算力。
-        # 计数放类属性（Handler 每请求一个实例，放实例上等于永远从 0 开始）。
-        cap = int(scfg.get("regen_per_day") or 2)
-        key = (day, cat)
-        used = Handler._regen_count.get(key, 0)
-        if cap and used >= cap:
-            self._redirect("/summary?s=%s&c=%s&day=%s&m=%s" % (
-                uid, urllib.parse.quote(cat), day,
-                urllib.parse.quote("今天的重新生成次数已用完（%d 次）" % cap)))
-            return
-        Handler._regen_count[key] = used + 1
-        # 删掉旧缓存：否则页面会一直显示旧内容，用户以为没生效
-        store.conn.execute("DELETE FROM summaries WHERE day=? AND cat=?", (day, cat))
-        store.conn.commit()
-        if _WORKER is not None:
-            _WORKER.request(day, cat)
-        else:
-            summary.build(store, cfg, day, cat)
-        self._redirect("/summary?s=%s&c=%s&day=%s" % (
-            uid, urllib.parse.quote(cat), day))
-
     # ---- POST
 
     def do_POST(self):                         # noqa: N802
@@ -1503,8 +1197,6 @@ class Handler(BaseHTTPRequestHandler):
             elif path == "/clear":
                 store.clear_profile(uid)
                 self._redirect("/me?s=" + uid + "&m=" + urllib.parse.quote("阅读记录已清除"))
-            elif path == "/summary":
-                self._summary_post(uid, form, store, cfg)
             elif path == "/tr":
                 self._translate_post(uid, form, store, cfg)
             else:
@@ -1720,12 +1412,6 @@ def main() -> int:
         res = refresh_round(store, cfg, force=True, budget=20.0)
         print("[init] 抓取 %d 个源：成功 %d 失败 %d，库内 %d 条"
               % (res["tried"], res["ok"], res["fail"], store.article_count()))
-
-    # 总结生成线程必须先起：Refresher 每轮会往它的队列里排任务，
-    # 顺序反了第一轮预生成会因为 _WORKER 还是 None 而空转（只是白等一轮，不致命）。
-    global _WORKER
-    _WORKER = SummaryWorker(store, cfg)
-    _WORKER.start()
 
     Refresher(store, cfg).start()
 

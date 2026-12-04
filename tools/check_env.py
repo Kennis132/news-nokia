@@ -253,7 +253,7 @@ def check_net(port):
 
 
 def check_files(root):
-    need = ["src/app.py", "src/store.py", "src/render.py", "src/summary.py",
+    need = ["src/app.py", "src/store.py", "src/render.py", "src/extract.py",
             "config.example.json"]
     miss = [p for p in need if not os.path.isfile(os.path.join(root, p))]
     if miss:

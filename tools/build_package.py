@@ -54,7 +54,8 @@ def secrets_from_local_config() -> list[str]:
     # 一旦哪天它被写进某个默认值或文档示例，扫描也发现不了。
     # 每个带 api_key 的段都要扫。**2026-11-28 踩过**：密钥从 ask 段迁到 summary 段，
     # 这里漏了 summary，结果 config.example.json 把真实 key 原样带进了发布包。
-    for k in ("summary", "ask", "translate", "ai_classify"):
+    # 2026-12-04 段名又从 summary 改成 model（总结功能下线），清单同步。
+    for k in ("model", "summary", "ask", "translate", "ai_classify"):
         key = ((cfg.get(k) or {}).get("api_key") or "").strip()
         if len(key) >= 8:
             out.append(key)
@@ -77,7 +78,7 @@ def write_example() -> int:
     cfg["access_code"] = ""
     cfg["proxy"] = ""
     # 同上：新增段落时这里必须同步，否则示例配置会带着真实 key 发出去。
-    for k in ("summary", "ask", "translate", "ai_classify"):
+    for k in ("model", "summary", "ask", "translate", "ai_classify"):
         if isinstance(cfg.get(k), dict):
             cfg[k]["api_key"] = ""
     # 仅供新机首次生成，端口保持默认

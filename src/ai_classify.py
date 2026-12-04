@@ -121,7 +121,7 @@ def classify_batch(cfg: dict, rows) -> tuple[dict[str, str], str, int]:
         return {}, "", 0
     if not ccfg.get("enabled", True):
         return {}, "AI 分类未启用", 0
-    acfg = cfg.get("summary") or {}
+    acfg = cfg.get("model") or {}
     if not (acfg.get("api_key") or cfg.get("api_key") or "").strip():
         return {}, "未配置 API Key", 0
 
