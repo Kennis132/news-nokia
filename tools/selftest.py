@@ -872,6 +872,88 @@ def unit_tests() -> None:
           extract._drop_leading_digest(["一句话。", "一句话。" * 2]) ==
           ["一句话。", "一句话。" * 2])
 
+    # ---- 2026-12-18 回归：标题在 <header> 里导致锚点不可达 → 降级全文档 <p> 丢列表
+    # <header> 在 SKIP_TAGS 里、采集器不下钻；旧实现仍把它里面的 <h1> 当正文起点，
+    # 于是 started 永不置位、两路都收 0 字 → 落进「全文档所有 <p>」兜底，
+    # <ul><li> / <figcaption> 整块丢失（开源中国 Jync 1702→648 字）。
+    HDR_ANCHOR = """<html><body><div class="app">
+      <header><h1>开源项目发布说明</h1><time>2026-12-18</time></header>
+      <section class="article-body">
+        <p>这是一段正常的正文导语，说明本次发布的主要变化与升级内容。</p>
+        <ul>
+          <li>新增数据库 JDBC 插件，支持任意数据库类型自由扩展能力</li>
+          <li>终端内置命令补全与密码填充，输入更快更省心更顺手</li>
+        </ul>
+        <p>感谢所有提交反馈的朋友，欢迎到仓库点亮 Star 支持项目。</p>
+      </section>
+    </div></body></html>"""
+    b_ha, _ = extract.extract_article(HDR_ANCHOR, "http://x/ha.html",
+                                      title="开源项目发布说明")
+    check("标题在 header 里时列表不丢", "JDBC 插件" in b_ha, repr(b_ha[:80]))
+    check("标题在 header 里时正文不降级", len(b_ha.split("\n")) == 4, repr(b_ha))
+
+    # ---- figcaption 也是正文块（TWZ 的图注，约 1000 字/篇）
+    FIGCAP = """<html><body><div class="entry-content">
+      <p>第一段正文，介绍事件的主要经过与各方反应。</p>
+      <figure><img src="http://x/a.jpg">
+        <figcaption>A German Patriot launcher on a truck. Bundeswehr</figcaption></figure>
+      <p>第二段正文，补充背景信息与后续影响。</p>
+    </div></body></html>"""
+    b_fc, _ = extract.extract_article(FIGCAP, "http://x/fc.html")
+    check("figcaption 图注收进正文", "Bundeswehr" in b_fc, repr(b_fc))
+
+    # ---- 摘要里夹着被 _para_ok 过滤掉的短标题（「本版概要」「新增」）仍要删干净
+    # 严格前缀比较会因这几个字缺失而失败，482 字无空格摘要留在首段。
+    _dj_head = ("某项目v2.0发布本版概要本版新增了数据库插件与工作流画布并修复了"
+                "多处已知问题新增数据库插件支持更多数据库类型扩展优化了任务调度与"
+                "模型管理流程并改善了页面交互体验本版还补齐了若干文档与示例配置"
+                "此外还更新了二十余项界面与性能细节修复")
+    _dj_rest = ["某项目 v2.0 发布",
+                "本版新增了数据库插件与工作流画布，并修复了多处已知问题。",
+                "新增数据库插件，支持更多数据库类型扩展。",
+                "优化了任务调度与模型管理流程并改善了页面交互体验。",
+                "本版还补齐了若干文档与示例配置。",
+                "此外还更新了二十余项界面与性能细节修复。"]
+    _dj_got = extract._drop_leading_digest([_dj_head] + _dj_rest)
+    check("摘要夹短标题仍能识别删除", _dj_got == _dj_rest, str(_dj_got[:2]))
+    _notdup = ["这是一段很长很长而且与后文完全不同的导语内容开头" * 4 + "突然断掉",
+               "接下来第二段讲的是另一件事情的进展与后续安排。",
+               "第三段补充细节，与导语并无重复。"]
+    check("不与后文重复的长首段不被误删",
+          extract._drop_leading_digest(_notdup) == _notdup)
+
+    # ---- related-posts 相关列表（小众软件）：class 剪掉，正文不留上周文章标题
+    RELATE = """<html><body><article>
+      <p>正文第一段，讲这周免费领取的游戏和活动安排。</p>
+      <p>正文第二段，补充领取方式与截止时间等细节。</p>
+      <div class="related-posts"><h3>相关</h3><ul>
+        <li>上周的领取列表标题，与本文无关</li><li>再上周的另一条无关标题</li>
+      </ul></div>
+    </article></body></html>"""
+    b_rl, _ = extract.extract_article(RELATE, "http://x/rl.html")
+    check("related-posts 相关列表被剪掉", "上周的领取列表" not in b_rl, repr(b_rl))
+
+    # ---- 英文推荐位标题（DefenseScoop 的 Latest Podcasts）也是正文终点
+    PODCAST = """<html><body><main>
+      <div class="story">
+        <p>正文第一段，讲这次试点的核心内容与测试结果。</p>
+        <p>正文第二段，补充后续计划和相关方回应。</p>
+      </div>
+      <section><h2>Latest Podcasts</h2><ul>
+        <li>播客标题一，聊的是别的话题</li><li>播客标题二，也是别的内容</li>
+      </ul></section>
+    </main></body></html>"""
+    b_pd, _ = extract.extract_article(PODCAST, "http://x/pd.html")
+    check("英文推荐位标题后内容被截断", "播客标题一" not in b_pd, repr(b_pd))
+
+    # ---- TWZ 评论占位尾行
+    _twz_tail = ["正文最后一段，讲德国防空系统订单的后续影响。",
+                 "Contact the author: joe@twz.com", "Loading comments…",
+                 "Comments couldn’t be loaded. Please refresh the page."]
+    check("TWZ 评论占位尾行被清掉",
+          extract._strip_trailing_noise(_twz_tail) == _twz_tail[:1],
+          str(extract._strip_trailing_noise(_twz_tail)))
+
     # ---- 结尾声明/推广行（IT之家每篇末尾都有「广告声明」）
     for tail in ("广告声明：文内含有的对外跳转链接（包括不限于超链接、二维码、口令等形式），用于传递更多信息。",
                  "免责声明：本文仅代表作者个人观点。",

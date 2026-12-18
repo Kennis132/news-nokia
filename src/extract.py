@@ -9,13 +9,17 @@
 
 from __future__ import annotations
 
+import difflib
 import hashlib
 import html as html_mod
 import re
 from html.parser import HTMLParser
 from urllib.parse import urljoin, urlsplit
 
-BLOCK_TAGS = {"p", "h1", "h2", "h3", "h4", "li", "blockquote", "pre"}
+# `figcaption`：TWZ 等站把图片说明放在 <figcaption> 里，正文段落是 <p>。
+# 不列入块级标签时这些图注只有 leaf 模式收得到，而 leaf 又常因「增量不够 1.5 倍」
+# 不切换 → 整篇图注丢失（实测 TWZ 8183 字里 1013 字全是图注）。
+BLOCK_TAGS = {"p", "h1", "h2", "h3", "h4", "li", "blockquote", "pre", "figcaption"}
 CONTAINER_TAGS = {"div", "article", "section", "td", "main"}
 VOID_TAGS = {"img", "br", "hr", "meta", "link", "input", "source", "area", "base", "col"}
 SKIP_TAGS = {"script", "style", "noscript", "template", "iframe", "svg", "form",
@@ -54,7 +58,12 @@ BAD_BLOCK = re.compile(
     # 卫星社的「相关阅读」卡片：article__article / -desc / -info 三块连在一起，
     # 是别的文章的标题 + 配图 + 时间。实测一篇讲伊朗的稿子，正文里因此多出
     # 「伊朗伊斯兰革命卫队：一艘油轮…」这条标题、它的时间，以及那张**别的文章的配图**。
-    r"article__article", re.I)
+    r"article__article|"
+    # 小众软件的「相关」列表：<div class="related-posts"><h3>相关</h3><ul>…</ul>。
+    # 标题只有「相关」两个字，不在 RECOMMEND_HEAD 的词里；而按 class 认列表
+    # 是 WordPress 常驻插件固定类名，足够特异（不能用宽泛的 related，会误伤
+    # SOFREP 的 related-title=COMMENTS）。不剪会带进上周整列文章标题。
+    r"related-posts", re.I)
 
 # 「导语/电头」容器。
 #
@@ -324,7 +333,14 @@ UI_LINE = re.compile(
 # 正文被从中间截断（6095 字 → 1177 字）。class 名在真实站点上太不可靠。
 RECOMMEND_HEAD = re.compile(
     r"精选|推荐|相关阅读|相关新闻|延伸阅读|热门|猜你|更多精彩|"
-    r"阅读排行|点击排行|编辑推荐|大家都在看|相关文章", re.I)
+    r"阅读排行|点击排行|编辑推荐|大家都在看|相关文章|"
+    # 英文站的同义边界。**必须锚定在开头** —— 中文侧是「短标题里出现即算」，
+    # 英文若也用包含匹配，正文小标题里带 related/recommend 就会被从中间截断。
+    # 实测 DefenseScoop 正文容器 <main> 里跟着 <h2>Latest Podcasts</h2> + 20 条
+    # 播客卡片（实测多出 1700 字别的文章标题），正是靠这条边界拦下。
+    r"^\s*(?:related|recommend(?:ed|ations?)?|latest\s+podcasts?|"
+    r"most\s+(?:read|popular)|you\s+may\s+also\s+like|read\s+more|"
+    r"more\s+stories|editor'?s?\s+picks?|popular\s+posts)\b", re.I)
 
 HEADING_TAGS = {"h1", "h2", "h3", "h4", "h5", "h6"}
 
@@ -619,6 +635,16 @@ def _para_ok(text: str) -> bool:
     return True
 
 
+def _under_skipped(node: Node) -> bool:
+    """这个节点的祖先链里有没有 SKIP_TAGS（采集器永远不会走进去的子树）。"""
+    p = node.parent
+    while p is not None:
+        if p.tag in SKIP_TAGS:
+            return True
+        p = p.parent
+    return False
+
+
 def _find_title_heading(node: Node, title: str) -> Node | None:
     """在容器里找「内容等于文章标题」的那个标题元素。
 
@@ -629,10 +655,19 @@ def _find_title_heading(node: Node, title: str) -> Node | None:
 
     只在容器里确实存在这样的标题时才启用（大多数站点没有），
     找不到就走原来的逻辑，因此对既有源零影响。
+
+    **标题在 SKIP_TAGS 子树里（最常见的 <header>）时必须返回 None**：
+    采集器不走进 <header>，这个锚点永远走不到 → `state["started"]` 一直是 False
+    → 块级/叶级两路都收 0 字 → 触发「全文档所有 <p>」兜底。那条兜底只认 <p>，
+    `<ul><li>`、`<figure>/<figcaption>` 整块丢失。实测开源中国、小众软件、
+    TWZ、DefenseScoop 的 <h1> 都在 <header> 里，全中这个坑（开源中国 Jync
+    那篇 1702 字正文只剩 648 字，全是 li 的点）。
     """
     if not title:
         return None
     for h in node.find_all(*HEADING_TAGS):
+        if _under_skipped(h):
+            continue
         if _same_text(h.text(), title):
             return h
     return None
@@ -850,6 +885,11 @@ TAIL_NOISE = re.compile(
     # 实测小众软件正文里「用不着再下载 App、填密码」被旧规则判成推广行，
     # 整篇被 boddy_has_junk 标脏（假阳性）。
     r"下载\s*[^\n]{0,6}APP[^\n]{0,10}$|"
+    # TWZ 页尾三行：作者邮箱 + 评论区占位（「Loading comments…」/
+    # 「Comments couldn't be loaded. Please refresh the page.」）。
+    # 锚定整行，句子级不会误伤（正文里不会整行只写这句）。
+    r"^\s*Loading comments\b|^\s*Comments couldn.t be loaded\b|"
+    r"^\s*Contact the author\s*[:：]|"
     r"更多(精彩|内容)请|点击(查看|阅读)原文",
     re.I)
 
@@ -1102,6 +1142,26 @@ def _cmp_key(text: str) -> str:
     return re.sub(r"[\s\W_]+", "", text or "")
 
 
+def _digest_like_prefix(head: str, rest: str) -> bool:
+    """head 是不是 rest 开头那一份「压缩摘要」。
+
+    严格前缀只对「摘要里所有短标题都在正文段落里」的页面成立。实测 Jync 那篇的
+    摘要夹着「本版概要」「新增」「优化」这类 2~4 字、无标点的 <h2> 小标题，它们在
+    段落收集阶段被 `_para_ok` 过滤掉，后面各段的拼接里没有这几个词 → 严格前缀
+    比较失败 → 482 字无空格摘要在正文第一段原样留下。
+    这里放宽为：与 rest 开头（head 长度 + 120 字以内）的重合度 ≥ 90%。
+    实测 Jync 98%、其余 11/12 条 100%；正常长导语不会与后文大面积重复，
+    且调用方还有「≥100 字 + 不以句末标点收尾」两道闸。
+    """
+    if not head or not rest:
+        return False
+    if rest.startswith(head):
+        return True
+    sm = difflib.SequenceMatcher(None, head, rest[:len(head) + 120])
+    matched = sum(b.size for b in sm.get_matching_blocks())
+    return matched >= len(head) * 0.9
+
+
 def _drop_leading_digest(paras: list[str]) -> list[str]:
     """去掉冒充第一段的「被截断的正文摘要」。
 
@@ -1113,7 +1173,8 @@ def _drop_leading_digest(paras: list[str]) -> list[str]:
 
     三条同时满足才删，避免误删正常导语：
     1. 首段够长（≥100 字，短导语不会这么长）；
-    2. 去掉空白与标点后，它是**后面各段拼接起来**的前缀；
+    2. 去掉空白与标点后，它是**后面各段拼接起来**的前缀（允许极少数被过滤掉的
+       短标题造成的缺口，见 `_digest_like_prefix`）；
     3. 原文不以句末标点收尾 —— 完整句子会收尾，被截断的摘要不会。
     """
     for _ in range(3):
@@ -1122,7 +1183,7 @@ def _drop_leading_digest(paras: list[str]) -> list[str]:
         head = _cmp_key(paras[0])
         if len(head) < 100 or _SENT_END.search(paras[0]):
             return paras
-        if not _cmp_key("".join(paras[1:])).startswith(head):
+        if not _digest_like_prefix(head, _cmp_key("".join(paras[1:]))):
             return paras
         paras = paras[1:]
     return paras
@@ -1226,7 +1287,15 @@ def extract_article(html: str, base_url: str, selector_hint: str = "",
 
     paras: list[str] = []
     start_at = _find_title_heading(best, title)
-    _collect_blocks(best, paras, start_at=start_at)
+    # 锚点若根本没被走到（例如标题藏在 <header> 等 SKIP_TAGS 子树里，采集器
+    # 不进那棵树），state["started"] 会一直是 False，两路采集全空 → 落进
+    # 「全文档所有 <p>」兜底，丢掉 <li>/<figcaption> 等块。这里显式检测并退回
+    # 「无锚点」重采一次，避免静默降级。
+    st_blk = {"started": start_at is None}
+    _collect_blocks(best, paras, start_at=start_at, state=st_blk)
+    if start_at is not None and not st_blk["started"]:
+        paras = []
+        _collect_blocks(best, paras)
     paras = _dedupe(paras)
 
     body = "\n".join(paras)
@@ -1251,7 +1320,11 @@ def extract_article(html: str, base_url: str, selector_hint: str = "",
     #   CGTN   333 → 371 字（1.1 倍，不切，避免语言菜单）
     #   界面   345 → 379 字（1.1 倍，不切，避免评论/排行）
     leaf_paras: list[str] = []
-    _collect_leaf_blocks(best, leaf_paras, start_at=start_at)
+    st_leaf = {"started": start_at is None}
+    _collect_leaf_blocks(best, leaf_paras, start_at=start_at, state=st_leaf)
+    if start_at is not None and not st_leaf["started"]:
+        leaf_paras = []
+        _collect_leaf_blocks(best, leaf_paras)
     leaf_paras = _dedupe(leaf_paras)
     leaf_body = "\n".join(leaf_paras)
     if len(body) < 100:
